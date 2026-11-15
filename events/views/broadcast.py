@@ -68,14 +68,14 @@ class BroadcastMessageCreateView(generics.CreateAPIView):
             broadcast.sent_count = success_count
             broadcast.save(update_fields=['sent_count'])
 
-class BroadcastMessageListView(generics.ListAPIView):
+class BroadcastMessageListView(BroadcastMessageCreateView, generics.ListCreateAPIView):
     serializer_class = BroadcastMessageSerializer
     permission_classes = [IsAuthenticated]
     
     def get_queryset(self):
         event_id = self.kwargs.get('id')
         event = get_object_or_404(Event, id=event_id)
-        if event.owner != self.request.user:
+        if event.owner != self.request.user and getattr(self.request.user, 'role', None) != 'ADMIN':
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied("You do not have permission to view broadcasts for this event.")
         return BroadcastMessage.objects.filter(event=event)

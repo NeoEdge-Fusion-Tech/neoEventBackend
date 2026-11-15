@@ -88,4 +88,12 @@ class VendorPublicProfileView(generics.RetrieveAPIView):
         try:
             return VendorBusiness.objects.get(id=lookup)
         except (ValueError, ValidationError, VendorBusiness.DoesNotExist):
-            return get_object_or_404(VendorBusiness, custom_url=lookup)
+            pass
+        try:
+            return VendorBusiness.objects.get(user__id=lookup)
+        except (ValueError, ValidationError, VendorBusiness.DoesNotExist):
+            pass
+        obj = VendorBusiness.objects.filter(custom_url=lookup).first() or VendorBusiness.objects.filter(user__username=lookup).first()
+        if obj:
+            return obj
+        return get_object_or_404(VendorBusiness, custom_url=lookup)

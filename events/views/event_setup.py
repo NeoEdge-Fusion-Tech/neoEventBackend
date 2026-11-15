@@ -56,6 +56,26 @@ class OwnerEventListView(generics.ListAPIView):
 
 
 @extend_schema(
+    tags=["Event Management"],
+    summary="List events assigned to the authenticated vendor/photographer",
+)
+class AssignedEventListView(generics.ListAPIView):
+    serializer_class = EventListSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        from django.db.models import Q
+        user = self.request.user
+        return (
+            Event.objects.filter(
+                Q(vendors__vendor=user) | Q(vendors__invited_email=user.email)
+            )
+            .select_related("owner")
+            .distinct()
+        )
+
+
+@extend_schema(
     tags=["Events"],
     summary="Get event details by slug",
     description=(

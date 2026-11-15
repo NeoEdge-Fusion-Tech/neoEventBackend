@@ -9,6 +9,7 @@ from .views import (
     EventDeleteView,
     EventPresignedUploadUrlView,
     OwnerEventListView,
+    AssignedEventListView,
     EventTriggerClassificationView,
     DuplicateEventView,
     BroadcastMessageCreateView,
@@ -36,6 +37,8 @@ urlpatterns = [
     path("events/", EventListView.as_view(), name="event-list-base",),
     path("events/all/", EventListView.as_view(), name="event-list",),
     path("events/mine/", OwnerEventListView.as_view(), name="event-list-mine",),
+    path("events/owned/", OwnerEventListView.as_view(), name="event-list-owned",),
+    path("events/assigned/", AssignedEventListView.as_view(), name="event-list-assigned",),
     path("events/create/", EventCreateView.as_view(), name="event-create",),
     path("events/generate-presigned-url/", EventPresignedUploadUrlView.as_view(), name="event-generate-presigned-url",),
 
@@ -63,8 +66,8 @@ urlpatterns = [
     # ── Vendor: respond to invitation & view own assignments ─────────────────
 
     # Accept or decline an invitation using the unique code
-    path("events/invitations/<uuid:invitation_code>/setup/", VendorSetupPasswordView.as_view(), name="vendor-setup-password",),
-    path("events/invitations/<uuid:invitation_code>/respond/", VendorRespondToInviteView.as_view(), name="vendor-respond-invite",),
+    path("events/invitations/<str:invitation_code>/setup/", VendorSetupPasswordView.as_view(), name="vendor-setup-password",),
+    path("events/invitations/<str:invitation_code>/respond/", VendorRespondToInviteView.as_view(), name="vendor-respond-invite",),
 
     # Vendor's personal dashboard of all their assignments
     path("events/vendors/my-assignments/", MyVendorAssignmentsView.as_view(), name="vendor-my-assignments",),

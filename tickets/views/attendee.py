@@ -235,7 +235,7 @@ class MyAttendeeProfileView(generics.RetrieveUpdateAPIView):
 
 
 @extend_schema(tags=["Attendee Dashboard"])
-class PaymentHistoryView(generics.ListAPIView):
+class PaymentHistoryView(APIView):
     """
     Returns a payment history derived from the attendee's ticket purchases.
     Each registration with a ticket_price > 0 appears as a payment record.
@@ -246,20 +246,17 @@ class PaymentHistoryView(generics.ListAPIView):
         summary="Get Payment History",
         description="Returns all ticket purchase records for the authenticated attendee, ordered newest first.",
     )
-    def get_queryset(self):
-        attendee_profile = getattr(self.request.user, "attendee_profile", None)
+    def get(self, request, *args, **kwargs):
+        attendee_profile = getattr(request.user, "attendee_profile", None)
         if not attendee_profile:
-            return EventRegistration.objects.none()
-        return (
+            return Response([])
+        qs = (
             EventRegistration.objects
             .select_related("event", "ticket_type")
-            .filter(attendee_email=self.request.user.email)
+            .filter(attendee_email=request.user.email)
             .exclude(status=EventRegistration.Status.CANCELLED)
             .order_by("-registered_at")
         )
-
-    def list(self, request, *args, **kwargs):
-        qs = self.get_queryset()
         data = []
         for reg in qs:
             data.append({

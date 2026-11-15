@@ -144,7 +144,11 @@ class VendorRemoveView(generics.DestroyAPIView):
 
     def destroy(self, request, *args, **kwargs):
         vendor_assignment = self.get_object()
-        vendor_username = vendor_assignment.vendor.username
+        vendor_username = (
+            vendor_assignment.vendor.username
+            if vendor_assignment.vendor
+            else (vendor_assignment.invited_name or vendor_assignment.invited_email)
+        )
         vendor_assignment.delete()
         return Response(
             {"message": f"Vendor '{vendor_username}' has been removed from the event."},
@@ -196,19 +200,13 @@ class VendorRespondToInviteView(APIView):
                 "You are not the recipient of this invitation."
             )
 
-        # Prevent responding to an already-confirmed invitation
-        if invitation.is_confirmed:
-            return Response(
-                {"detail": "This invitation has already been accepted."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         serializer = VendorAcceptInviteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         if serializer.validated_data["accept"]:
             invitation.is_confirmed = True
-            invitation.accepted_at = timezone.now()
+            if not invitation.accepted_at:
+                invitation.accepted_at = timezone.now()
             # Link the vendor if it was previously None
             if not invitation.vendor:
                 invitation.vendor = request.user

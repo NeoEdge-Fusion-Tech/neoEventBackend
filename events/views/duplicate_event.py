@@ -20,7 +20,8 @@ class DuplicateEventView(APIView):
         summary="Duplicate an existing event",
         description="Creates a copy of an existing event including its ticket types and custom questions. Does not copy attendees or vendors."
     )
-    def post(self, request, event_id, *args, **kwargs):
+    def post(self, request, id=None, event_id=None, *args, **kwargs):
+        event_id = id or event_id
         original_event = get_object_or_404(Event, id=event_id)
         self.check_object_permissions(self.request, original_event)
 

@@ -18,6 +18,7 @@ class IsEventOwnerRole(BasePermission):
         )
 
     def has_object_permission(self, request, view, obj):
-        # obj is the Event instance — only its owner, or the super admin, may write/delete it
+        # obj is the Event instance (or related object like PromoCode with obj.event)
         user = request.user
-        return user.role == user.Role.ADMIN or obj.owner == user
+        owner = getattr(obj, "owner", None) or getattr(getattr(obj, "event", None), "owner", None)
+        return user.role == user.Role.ADMIN or owner == user

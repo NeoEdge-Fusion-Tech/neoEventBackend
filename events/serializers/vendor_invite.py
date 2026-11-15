@@ -106,6 +106,7 @@ class EventVendorDetailSerializer(serializers.ModelSerializer):
             "vendor_email",
             "role",
             "role_display",
+            "invitation_code",
             "is_confirmed",
             "invited_at",
             "vendor_phone",

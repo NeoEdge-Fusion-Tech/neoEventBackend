@@ -134,10 +134,10 @@ class EventCreateSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         is_partial = self.partial  # True for PATCH
-        start_date = attrs.get("start_date")
-        end_date = attrs.get("end_date")
+        start_date = attrs.get("start_date", getattr(self.instance, "start_date", None) if self.instance else None)
+        end_date = attrs.get("end_date", getattr(self.instance, "end_date", None) if self.instance else None)
         registration_deadline = attrs.get("registration_deadline")
-        registration_start = attrs.get("registration_start")
+        registration_start = attrs.get("registration_start", getattr(self.instance, "registration_start", None) if self.instance else None)
 
         now = timezone.now()
 
@@ -158,7 +158,8 @@ class EventCreateSerializer(serializers.ModelSerializer):
             })
 
         ticket_types = attrs.get("ticket_types", [])
-        max_participants = attrs.get("max_participants", 100)
+        default_max = getattr(self.instance, "max_participants", 100) if self.instance else 100
+        max_participants = attrs.get("max_participants", default_max)
         total_capacity = sum(ticket.get("quantity", 0) for ticket in ticket_types)
         if ticket_types and total_capacity > max_participants:
             raise serializers.ValidationError({
@@ -200,35 +201,37 @@ class EventCreateSerializer(serializers.ModelSerializer):
         return event
 
     def update(self, instance, validated_data):
-        ticket_types_data = validated_data.pop("ticket_types", [])
-        custom_questions_data = validated_data.pop("custom_questions", [])
+        ticket_types_data = validated_data.pop("ticket_types", None)
+        custom_questions_data = validated_data.pop("custom_questions", None)
         vendors_data = validated_data.pop("vendors", [])
         
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
 
-        keep_ids = []
-        for ticket_data in ticket_types_data:
-            ticket_id = ticket_data.get("id")
-            if ticket_id:
-                TicketType.objects.filter(id=ticket_id, event=instance).update(**{k: v for k, v in ticket_data.items() if k != 'id'})
-                keep_ids.append(ticket_id)
-            else:
-                new_tt = TicketType.objects.create(event=instance, **{k: v for k, v in ticket_data.items() if k != 'id'})
-                keep_ids.append(new_tt.id)
-        TicketType.objects.filter(event=instance).exclude(id__in=keep_ids).delete()
+        if ticket_types_data is not None:
+            keep_ids = []
+            for ticket_data in ticket_types_data:
+                ticket_id = ticket_data.get("id")
+                if ticket_id:
+                    TicketType.objects.filter(id=ticket_id, event=instance).update(**{k: v for k, v in ticket_data.items() if k != 'id'})
+                    keep_ids.append(ticket_id)
+                else:
+                    new_tt = TicketType.objects.create(event=instance, **{k: v for k, v in ticket_data.items() if k != 'id'})
+                    keep_ids.append(new_tt.id)
+            TicketType.objects.filter(event=instance).exclude(id__in=keep_ids).delete()
 
-        keep_q_ids = []
-        for q_data in custom_questions_data:
-            q_id = q_data.get("id")
-            if q_id:
-                CustomQuestion.objects.filter(id=q_id, event=instance).update(**{k: v for k, v in q_data.items() if k != 'id'})
-                keep_q_ids.append(q_id)
-            else:
-                new_q = CustomQuestion.objects.create(event=instance, **{k: v for k, v in q_data.items() if k != 'id'})
-                keep_q_ids.append(new_q.id)
-        CustomQuestion.objects.filter(event=instance).exclude(id__in=keep_q_ids).delete()
+        if custom_questions_data is not None:
+            keep_q_ids = []
+            for q_data in custom_questions_data:
+                q_id = q_data.get("id")
+                if q_id:
+                    CustomQuestion.objects.filter(id=q_id, event=instance).update(**{k: v for k, v in q_data.items() if k != 'id'})
+                    keep_q_ids.append(q_id)
+                else:
+                    new_q = CustomQuestion.objects.create(event=instance, **{k: v for k, v in q_data.items() if k != 'id'})
+                    keep_q_ids.append(new_q.id)
+            CustomQuestion.objects.filter(event=instance).exclude(id__in=keep_q_ids).delete()
                 
         for vendor_data in vendors_data:
             vendor_serializer = VendorInviteSerializer(

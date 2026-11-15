@@ -31,7 +31,9 @@ class VendorGalleryCategorySerializer(serializers.ModelSerializer):
 
 class VendorPublicProfileSerializer(serializers.ModelSerializer):
     gallery_categories = VendorGalleryCategorySerializer(many=True, read_only=True)
+    username = serializers.ReadOnlyField(source='user.username')
+    bio = serializers.ReadOnlyField(source='user.bio')
     
     class Meta:
         model = VendorBusiness
-        fields = ['id', 'business_name', 'address', 'city', 'state_or_county', 'country', 'email', 'phone_number', 'gallery_categories', 'custom_url']
+        fields = ['id', 'username', 'bio', 'business_name', 'address', 'city', 'state_or_county', 'country', 'email', 'phone_number', 'gallery_categories', 'custom_url']

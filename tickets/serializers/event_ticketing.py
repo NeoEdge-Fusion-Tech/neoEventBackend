@@ -47,7 +47,7 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
         fields = (
             "id", "event", "ticket_type", "full_name", "email", "phone_number", 
             "group_name", "attendees", "registration_code", "status", "registered_at",
-            "reference_image", "ai_consent", "answers"
+            "reference_image", "ai_consent", "promo_code", "answers"
         )
         read_only_fields = (
             "registration_code", "status", "registered_at",
@@ -191,7 +191,6 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
 
             if promo_obj:
                 # Need to update promo_obj use count
-                from django.db.models import F
                 from ..models.promo_code import PromoCode
                 PromoCode.objects.filter(id=promo_obj.id).update(current_uses=F("current_uses") + 1)
 
@@ -256,7 +255,7 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
                     )
                     
                     # Save answers
-                    from .event_registration import RegistrationAnswer
+                    from ..models.event_registration import RegistrationAnswer
                     from events.models import CustomQuestion
                     for ans_data in answers:
                         q_id = ans_data.get("question_id")
@@ -286,11 +285,34 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
                         "phone_number": phone_number,
                     }
                 )
+
+                from django.contrib.auth import get_user_model
+                User = get_user_model()
+                parts = full_name.split(' ') if full_name else []
+                first_name = parts[0] if len(parts) > 0 else ''
+                last_name = ' '.join(parts[1:]) if len(parts) > 1 else ''
+
+                user, user_created = User.objects.get_or_create(email=email, defaults={
+                    'username': email,
+                    'first_name': first_name,
+                    'last_name': last_name,
+                    'phone_number': phone_number,
+                    'role': 'ATTENDEE',
+                    'is_active': True,
+                })
+                if user_created:
+                    user.set_unusable_password()
+                    user.save()
+
+                if not attendee.user_id:
+                    attendee.user = user
+                    attendee.save()
+
                 if reference_image:
                     attendee.reference_image = reference_image
                     attendee.save()
                     # Trigger the AI embedding task asynchronously
-                    process_biometric_image.delay(attendee.email, attendee.reference_image.url)
+                    process_biometric_image.delay(attendee.email, attendee.reference_image.url, user_id=str(user.id))
 
                 registration = EventRegistration.objects.create(
                     attendee=attendee,
@@ -305,7 +327,7 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
                 )
                 
                 # Save answers
-                from .event_registration import RegistrationAnswer
+                from ..models.event_registration import RegistrationAnswer
                 from events.models import CustomQuestion
                 for ans_data in answers:
                     q_id = ans_data.get("question_id")
