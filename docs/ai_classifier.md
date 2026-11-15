@@ -105,12 +105,12 @@ Here is the step-by-step logic executed by the AI Engine:
 3. **Direct File Read**: Bypassing Django and HTTP entirely, FastAPI uses OpenCV to read the physical `.jpg` bytes directly from the shared disk (`/media/events/gallery/...`).
 4. **InsightFace Inference**: The `buffalo_s` model scans the image array, detecting $N$ faces.
 5. **Data Extraction**: For each detected face, the model extracts a bounding box and a mathematically unique 512-Dimensional `embedding`.
-6. **SQL Mapping**: For every single extracted embedding, FastAPI runs the following SQLAlchemy expression against the `pgvector` database extension:
+6. **SQL Mapping**: For every single extracted embedding, FastAPI runs the following SQLAlchemy cosine distance query against the `pgvector` database extension (`cosine_distance < 0.4`, corresponding to $>60\%$ cosine similarity):
    ```python
    closest_match = db.execute(
        select(BiometricIdentityModel)
-       .where(BiometricIdentityModel.face_encoding.l2_distance(embedding) < 1.0)
-       .order_by(BiometricIdentityModel.face_encoding.l2_distance(embedding))
+       .where(BiometricIdentityModel.face_encoding.cosine_distance(embedding) < 0.4)
+       .order_by(BiometricIdentityModel.face_encoding.cosine_distance(embedding))
        .limit(1)
    ).scalar_one_or_none()
    ```

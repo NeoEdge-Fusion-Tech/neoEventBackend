@@ -27,4 +27,4 @@ fi
 echo "🐳  Starting all services via Docker Compose..."
 echo ""
 
-docker compose -f docker-compose.dev.yml up --build "$@"
+docker compose --env-file .env.dev -f docker/docker-compose.dev.yml up --build "$@"

@@ -70,14 +70,14 @@ We use convenient shell scripts to bootstrap the development environments withou
 
 ### Backend Startup
 ```bash
-cd neoEventBackend
-./start_dev.sh
+cd backend
+./start_dev.sh -d
 ```
-*What it does: Uses Docker Compose (`docker-compose.dev.yml`) to orchestrate PostgreSQL (pgvector), Redis, Celery, the Django backend (`runserver`), and the FastAPI microservice.*
+*What it does: Uses Docker Compose (`docker/docker-compose.dev.yml` with `.env.dev`) to orchestrate PostgreSQL 17 (`pgvector:pg17` on host port `5434`), Redis (`redis:7-alpine` on host port `6380`), Celery, the Django backend (`runserver` on port `8000`), and the FastAPI microservice (port `8002`).*
 
 ### Frontend Startup
 ```bash
-cd neoEventUsers
+cd frontend
 ./start_dev.sh
 ```
 *What it does: Runs `npm install` (if necessary) and boots the Vite React development server on port `5173`.*

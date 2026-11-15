@@ -11,122 +11,88 @@ Before diving into the codebase, we highly recommend reading the core technical 
 1. [Product Requirements Document (PRD)](docs/neoevents_prd.md): The overarching business logic, user personas, and strict role-based access control.
 2. [System Architecture](docs/system_architecture.md): The "Bible". Explains how the microservices communicate, why the AI Engine is decoupled from Django, and the Direct-to-S3 bulk upload strategies.
 3. [AI Classifier Engine](docs/ai_classifier.md): Deep dive into the math and logic behind the `FastAPI + InsightFace + pgvector` microservice.
+4. [Architecture Overview](docs/architecture.md): Quick reference for user roles, API modules, and local startup scripts.
+5. [Setup & Run Commands](.commands/setup.md): Complete reference for both the 5-container Docker Compose stack and the Native Ubuntu (`.venv`) fallback setup.
 
 ---
 
 ## 🏗️ Architecture Overview
 
-The backend uses a heavily decoupled, microservice-inspired architecture:
+The backend uses a decoupled, microservice-inspired architecture:
 
-- **Orchestrator (Django REST Framework)**: Handles Auth, Database ORM, and Business Logic.
-- **AI Engine (FastAPI)**: A standalone microservice that mathematically analyzes images using OpenCV and InsightFace.
-- **Task Queue (Celery + Redis)**: Bridges Django and FastAPI asynchronously so massive photo batches never cause HTTP timeouts.
-- **Database (PostgreSQL + pgvector)**: Stores user data alongside 512-Dimensional facial vectors for native SQL-based similarity searches.
+- **Orchestrator (Django 6.0 + DRF)**: Handles Authentication, RBAC permissions, Database ORM, Ticketing, Payments, and Business Logic.
+- **AI Engine (FastAPI — `media_classifier/`)**: A standalone microservice on port `8002` that extracts 512-dimensional facial embeddings using OpenCV and InsightFace (`buffalo_s`) and maps them to attendees via SQLAlchemy and `pgvector`.
+- **Task Queue (Celery + Redis / AWS SQS)**: Bridges Django and FastAPI asynchronously (`core/sqs.py`) so bulk photo uploads and transactional emails never block HTTP requests.
+- **Database (PostgreSQL 17 + pgvector)**: Stores relational data alongside 512-dimensional `VectorField` embeddings (`accounts_biometricidentity` and `photos_photoface`) for native SQL cosine similarity searches.
 
 ---
 
 ## 🚀 Engineer Setup Guide: Local Development
 
-We have designed a fully isolated local development environment using Docker Compose. This ensures you can test everything (including massive photo uploads) entirely offline without touching AWS.
+We provide a fully isolated 5-container local development environment using Docker Compose (`db`, `redis`, `django`, `celery`, `fastapi`), plus a native Ubuntu `.venv` fallback documented in [`.commands/setup.md`](.commands/setup.md).
 
 ### 1. Configure the Environment
-Ensure you have the `.env.dev` file configured in the `neoEventBackend` folder. Specifically, `USE_S3=False` ensures that uploads bypass AWS and save directly to your local Docker `media_volume`.
+Ensure `.env.dev` is present in the `backend/` folder (you can copy from `.env.dev.example`). Setting `USE_S3=False` ensures local uploads save directly to the shared Docker `media_volume` mounted by both Django and FastAPI.
 
 ### 2. Start the Backend Infrastructure
-The backend relies on Docker to boot up Postgres, Redis, Django, Celery, and FastAPI simultaneously. It mounts a shared local volume so all services can read the uploaded images.
-
-Open your terminal and navigate to the backend directory:
+Open your terminal in the `backend/` directory:
 ```bash
-cd neoEventBackend
-```
-
-Start the cluster using the provided start script (in detached mode):
-```bash
+cd backend
 ./start_dev.sh -d
 ```
-*(Alternatively, you can manually run `docker-compose -f docker-compose.dev.yml up --build -d`)*
+*(Alternatively, run `docker compose --env-file .env.dev -f docker/docker-compose.dev.yml up --build -d`)*
 
-*Note: Both Django and FastAPI are configured for hot-reloading using host-volume mounting. You can edit Python files and the containers will restart automatically.*
+**Port Mappings (Local Dev):**
+- **Django API**: `http://localhost:8000`
+- **FastAPI Classifier**: `http://localhost:8002`
+- **PostgreSQL (`pgvector:pg17`)**: Host port `5434` -> Container port `5432`
+- **Redis (`redis:7-alpine`)**: Host port `6380` -> Container port `6379`
 
 ### 3. Verify the Setup
-The API should now be running at `http://127.0.0.1:8000/`. You can view the swagger docs at `http://127.0.0.1:8000/api/schema/swagger-ui/`.
+- **Swagger UI**: `http://localhost:8000/api/docs/`
+- **ReDoc**: `http://localhost:8000/api/redoc/`
+- **OpenAPI Schema (JSON/YAML)**: `http://localhost:8000/api/schema/`
+- **FastAPI Docs**: `http://localhost:8002/docs`
 
-*(Note: If you need to run individual python scripts or manage migrations manually, you can run `docker-compose -f docker-compose.dev.yml exec django python manage.py migrate`)*
-
----
-
-# Authentication System
-
-Neo Events uses **JWT authentication stored in secure HttpOnly cookies**.
-
-## Why this approach was chosen
-
-Instead of storing tokens in `localStorage`, the system uses HttpOnly cookies to improve security and reduce attack surface.
-
-### Key benefits:
-* Prevents token access via JavaScript (mitigates XSS attacks)
-* Centralized backend control over authentication state
-* Automatic cookie inclusion in requests (`credentials: include`)
-* Cleaner frontend state management (no manual token handling)
-
-## Authentication Flow
-1. User logs in via `/auth/login/`
-2. Backend issues Access token and Refresh token (HttpOnly cookies)
-3. Frontend sends requests with credentials enabled
-4. Backend validates cookies on every request
-5. Token refresh handled transparently
+*(To run management commands inside the container: `docker compose --env-file .env.dev -f docker/docker-compose.dev.yml exec django python manage.py migrate`)*
 
 ---
 
-# API Documentation (Swagger / ReDoc)
+## 🔐 Authentication System
 
-Neo Events provides full API documentation via **drf-spectacular**.
+NeoEvents uses a **hybrid JWT authentication model** powered by `djangorestframework-simplejwt`:
 
-### Swagger UI
-```
-/api/schema/swagger-ui/
-```
-Interactive API documentation for testing endpoints directly from the browser.
-
-### ReDoc
-```
-/api/schema/redoc/
-```
-Clean, structured API documentation for reference and integration.
+1. **Access Token (`30m` lifetime)**: Returned in the JSON response body (`{"access": "..."}`) upon login (`/api/account/login/`), refresh (`/api/account/refresh/`), or profile switch (`/api/account/switch-profile/`). The frontend stores it in `sessionStorage` and attaches it via the `Authorization: Bearer <access_token>` header.
+2. **Refresh Token (`7d` lifetime, rotated & blacklisted)**: Stored automatically in an `HttpOnly` cookie (`refresh_token`) via `res.set_cookie()`.
+3. **Automatic Silent Refresh**: When an API call returns `401 Unauthorized`, the frontend Axios interceptor (`src/api/axios.js`) calls `POST /api/account/refresh/` with `withCredentials: true`, rotating the `HttpOnly` refresh cookie and issuing a fresh access token.
 
 ---
 
-# Core Modules
+## 🧩 Core Modules
 
-## Accounts
-* User roles: Admin, Event Owner, Vendor (Photographer), Attendee
-* Attendee profiles for event participation and identity mapping
-* Vendor onboarding and assignment system
+### `accounts/`
+- Multi-role user model (`ADMIN`, `OWNER`, `VENDOR`, `ATTENDEE`, `VALIDATOR`) with dynamic role switching (`/api/account/switch-profile/`).
+- Email OTP verification (`/api/auth/verify-email/`, `/api/auth/resend-otp/`) and password reset flows.
+- `BiometricIdentity` storing 512-D `pgvector` facial encodings from attendee reference selfies.
 
-## Events
-* Event creation and lifecycle management
-* Vendor assignment (photographers, videographers, planners)
-* Event status control (Draft → Published → Active → Completed)
-* Public/private event configuration
+### `events/`
+- Event CRUD, slug/UUID resolution, duplication, and S3/Cloudinary presigned banner uploads.
+- Vendor invitation lifecycle (invite by email, password setup, accept/decline, vendor assignment media uploads, attendee vendor ratings).
+- Organizer attendee broadcasts (`EMAIL` / `SMS`).
 
-## Tickets & Registration
-* Ticket types (VIP, Regular, etc.)
-* Attendee registration system
-* QR code generation for entry validation
-* Check-in system for event access control
-* Registration lifecycle tracking
+### `tickets/`
+- Multi-tier ticket types (`EventTicket`), promo codes (`PERCENTAGE` / `FIXED`), and capacity tracking.
+- Attendee registration with optional biometric reference selfie upload, QR code generation, ticket transfer, and cancellation.
+- Multi-day check-in tracking (`CheckInRecord`), CSV export, printable HTML badges, and dedicated Validator app endpoints.
 
-## Vendors (Photographers-first design)
-* Event-based vendor invitations
-* Invitation code system
-* Role-based assignment per event
-* Confirmation workflow for vendors
+### `vendors/`
+- Vendor business customization (`VendorBusiness`), portfolio categories (`VendorGalleryCategory`), portfolio events (`VendorGalleryEvent`), media items (`VendorGallery`), and public vendor profiles (`/api/vendors/profile/<lookup>/`).
 
----
+### `photos/`
+- Attendee personal AI-mapped gallery (`/api/photos/events/<event_id>/my-gallery/`), public event gallery, photographer upload view, and organizer gallery with photographer filtering.
+- Direct-to-S3 presigned bulk uploads, Cloudinary bulk confirmation, and single-photo multipart uploads.
+- On-the-fly streaming `.zip` downloads for personal or selected photos.
 
-# Security Design
-* JWT stored in HttpOnly cookies
-* No reliance on `localStorage` for authentication
-* Role-based access control (RBAC)
-* Event ownership enforcement for sensitive operations
-* Vendor confirmation required before access to event resources
+### `payments/` & `notifications/`
+- **Payments**: Paystack transaction initialization (`/api/payments/initialize/`) and verification (`/api/payments/verify/`), with automatic ticket issuance and invoice emailing on success.
+- **Notifications**: Pluggable email (`ResendEmailBackend` / `DjangoSMTPEmailBackend`) and SMS (`TermiiSMSBackend` / `ConsoleSMSBackend`) services.

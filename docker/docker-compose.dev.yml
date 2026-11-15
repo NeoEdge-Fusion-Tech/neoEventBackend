@@ -1,0 +1,119 @@
+name: neoevents
+
+services:
+  db:
+    # Uses your locally cached Postgres 17.11 + pgvector image (instant startup, no C++ build):
+    image: pgvector/pgvector:pg17
+    # Or, to compile pgvector from source on postgres:17-alpine (fixed with $DOCKER_PG_LLVM_DEPS):
+    # build:
+    #   context: ..
+    #   dockerfile: docker/Dockerfile.postgres
+    container_name: neoevents_db_dev
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-iyanupy0007}
+      POSTGRES_DB: ${DB_NAME:-neoE_db}
+    ports:
+      - "${HOST_DB_PORT:-5434}:5432"
+    volumes:
+      - postgres_data_dev:/var/lib/postgresql/data
+    networks:
+      - neoevents_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-neoE_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: neoevents_redis_dev
+    ports:
+      - "${HOST_REDIS_PORT:-6380}:6379"
+    volumes:
+      - redis_data_dev:/data
+    networks:
+      - neoevents_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  django:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.django
+    container_name: neoevents_django_dev
+    command: python manage.py runserver 0.0.0.0:8000
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../.env.dev
+    volumes:
+      - ..:/app
+      - media_volume:/app/media
+    networks:
+      - neoevents_net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  celery:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.django
+    container_name: neoevents_celery_dev
+    entrypoint: []
+    command: celery -A core worker --loglevel=info
+    env_file:
+      - ../.env.dev
+    volumes:
+      - ..:/app
+      - media_volume:/app/media
+    networks:
+      - neoevents_net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      django:
+        condition: service_started
+    restart: unless-stopped
+
+  fastapi:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.fastapi
+    container_name: neoevents_fastapi_dev
+    command: uvicorn media_classifier.main:app --host 0.0.0.0 --port 8002 --reload
+    ports:
+      - "8002:8002"
+    env_file:
+      - ../.env.dev
+    volumes:
+      - ..:/app
+      - media_volume:/app/media
+      - insightface_models:/root/.insightface
+    networks:
+      - neoevents_net
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  neoevents_net:
+    driver: bridge
+
+volumes:
+  redis_data_dev:
+  postgres_data_dev:
+  media_volume:
+  insightface_models:

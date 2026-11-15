@@ -86,8 +86,13 @@ pytest>=7.0.0
 pytest-django>=4.5.0
 pytest-cov>=4.0.0
 
+# ── WSGI Server ───────────────────────────────────────────────────────────────
+gunicorn==22.0.0
+
 # ── Machine Learning / AI ──────────────────────────────────────────────────────
-numpy
-opencv-python-headless
-insightface
-onnxruntime
+# Handled in the dedicated FastAPI container via media_classifier/requirements.txt
+# (kept commented here to avoid compiling C++ extensions / >1GB bloat in Django):
+# numpy<2.0.0
+# opencv-python-headless
+# insightface
+# onnxruntime

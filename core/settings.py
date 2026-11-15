@@ -24,12 +24,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-^-mnk2$+t6=)n#hv*e19n=#i!pu$hu2g%&%d&nxob8td9d5*0$'
+SECRET_KEY = config('SECRET_KEY', default='django-insecure-^-mnk2$+t6=)n#hv*e19n=#i!pu$hu2g%&%d&nxob8td9d5*0$')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = config('DEBUG', default=True, cast=bool)
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [h.strip() for h in config('ALLOWED_HOSTS', default='*').split(',') if h.strip()]
 
 
 # custom user
@@ -101,12 +101,13 @@ WSGI_APPLICATION = 'core.wsgi.application'
 
 
 # CORS
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = config('CORS_ALLOW_ALL_ORIGINS', default=DEBUG, cast=bool)
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "http://localhost:5175",
+    o.strip() for o in config(
+        'CORS_ALLOWED_ORIGINS',
+        default='http://localhost:3000,http://localhost:5173,http://localhost:5175'
+    ).split(',') if o.strip()
 ]
 CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https://.*\.vercel\.app$",
@@ -270,14 +271,14 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Auth Cookie  
 AUTH_COOKIE = "refresh_token"
-AUTH_COOKIE_SECURE = False  # True in production
+AUTH_COOKIE_SECURE = config('AUTH_COOKIE_SECURE', default=not DEBUG, cast=bool)
 AUTH_COOKIE_HTTP_ONLY = True
-AUTH_COOKIE_SAMESITE = "Lax"
+AUTH_COOKIE_SAMESITE = config('AUTH_COOKIE_SAMESITE', default="Lax")
 AUTH_COOKIE_PATH = "/"
 
 
 # ── Email Settings (Resend SMTP Configuration) ───────────────────────────────
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_BACKEND = config('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
 EMAIL_HOST = 'smtp.resend.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True

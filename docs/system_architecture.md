@@ -74,9 +74,9 @@ sequenceDiagram
     participant FastAPI
     participant DB
 
-    Attendee->>React: Uploads Selfie during Onboarding
-    React->>Django: POST /api/accounts/biometrics/ (multipart)
-    Django->>DB: Saves image path to Disk
+    Attendee->>React: Uploads Selfie during Registration / Profile Update
+    React->>Django: POST /api/attendee/register/ or PATCH /api/profile/ (multipart)
+    Django->>DB: Saves reference_image & triggers signal
     Django->>Celery: trigger `process_biometric_image`
     Django-->>React: 200 OK (Registration Complete)
     Celery->>FastAPI: POST /process-reference {email, image_path}
@@ -111,11 +111,11 @@ This happens instantly in the background for every photo in the batch.
 1. **Load**: FastAPI pulls the physical file path from PostgreSQL and loads the image directly from the hard drive via OpenCV (Zero HTTP transfer latency).
 2. **Detect**: InsightFace scans the image. It might find 4 distinct faces in a group photo.
 3. **Extract & Store**: It extracts a unique 512D mathematical vector for each of the 4 faces and saves them into the `photos_photoface` table.
-4. **pgvector Query**: For each face, FastAPI runs a native SQL query:
+4. **pgvector Query**: For each face, FastAPI runs a native SQL cosine-distance (`<=>`) query:
    ```sql
-   SELECT user_id FROM accounts_biometricidentity 
-   WHERE face_encoding <-> [current_face_vector] < 1.0 
-   ORDER BY distance LIMIT 1;
+   SELECT email FROM accounts_biometricidentity 
+   WHERE face_encoding <=> [current_face_vector] < 0.4 
+   ORDER BY face_encoding <=> [current_face_vector] LIMIT 1;
    ```
 5. **Virtual Folders**: If Face 1 matches Attendee A, it inserts a record into `photos_userphoto` mapping Attendee A to the Photo. If Face 2 matches Attendee B, it inserts another record mapping Attendee B to the *same* photo.
 6. **Completion**: The photo's `ai_status` updates to `MAPPED_TO_USERS`.

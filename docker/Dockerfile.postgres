@@ -1,0 +1,15 @@
+# Extends your local postgres:17-alpine image with the pgvector C-extension.
+# Uses $DOCKER_PG_LLVM_DEPS (set inside postgres:17-alpine to "llvm21-dev clang21")
+# so the compiler version always matches the exact Alpine/Postgres build.
+FROM postgres:17-alpine
+
+RUN apk add --no-cache --virtual .build-deps \
+        git \
+        build-base \
+        $DOCKER_PG_LLVM_DEPS \
+    && git clone --branch v0.8.0 --depth 1 https://github.com/pgvector/pgvector.git /tmp/pgvector \
+    && cd /tmp/pgvector \
+    && make OPTFLAGS="" \
+    && make install \
+    && rm -rf /tmp/pgvector \
+    && apk del .build-deps
