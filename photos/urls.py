@@ -26,6 +26,8 @@ from .views import (
     RetrySinglePhotoView,
     EventOwnerGalleryView,
     PersonalGalleryZipView,
+     UserPhotoCountView,
+    PhotographerPhotoListView,
     NotifyAttendeesView,
     GeneratePresignedUrlView,
     ConfirmBulkS3UploadView,
@@ -33,6 +35,18 @@ from .views import (
 )
 
 urlpatterns = [
+
+    path(
+        "stats/count/",
+        UserPhotoCountView.as_view(),
+        name="photo-count",
+    ),
+
+    path(
+        "photographer-photos/",
+        PhotographerPhotoListView.as_view(),
+        name="photographer-photos",
+    ),
 
     path(
         "events/<uuid:event_id>/upload/",

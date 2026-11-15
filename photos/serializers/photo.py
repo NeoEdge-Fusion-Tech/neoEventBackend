@@ -32,6 +32,7 @@ class PhotoSerializer(serializers.ModelSerializer):
 
         read_only_fields = (
             "id",
+            "event",
             "uploader",
             "ai_status",
             "created_at",

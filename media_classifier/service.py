@@ -4,7 +4,7 @@ import cv2
 import urllib.request
 import numpy as np
 from datetime import datetime
-from sqlalchemy import select, update, cast, String
+from sqlalchemy import select, update, cast, String, text
 from insightface.app import FaceAnalysis
 
 from .models import PhotoModel, PhotoFaceModel, BiometricIdentityModel, UserPhotoModel
@@ -37,6 +37,29 @@ def read_image_from_url(image_url: str):
     except Exception as e:
         raise ValueError(f"Failed to fetch or decode image from {image_url}: {e}")
 
+def _is_remote_url(url: str) -> bool:
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return False
+    for local_prefix in ("http://localhost:8000/media/", "http://127.0.0.1:8000/media/"):
+        if url.startswith(local_prefix):
+            return False
+    return True
+
+
+def _resolve_local_media_path(url: str) -> str:
+    clean_url = url
+    for local_prefix in ("http://localhost:8000/media/", "http://127.0.0.1:8000/media/"):
+        if clean_url.startswith(local_prefix):
+            clean_url = clean_url[len(local_prefix):]
+            break
+    if clean_url.startswith("/media/"):
+        clean_url = clean_url.replace("/media/", "", 1)
+    elif clean_url.startswith("media/"):
+        clean_url = clean_url.replace("media/", "", 1)
+    clean_url = clean_url.lstrip("/")
+    return os.path.join(MEDIA_ROOT, clean_url)
+
+
 def process_reference_image(email: str, image_url: str, db, user_id: str = None):
     """
     Extracts 512D embedding from a user's reference selfie and updates BiometricIdentity.
@@ -46,17 +69,10 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
         print(f"DEBUG: __file__ inside service.py = {__file__}")
         print(f"DEBUG: MEDIA_ROOT = {MEDIA_ROOT}")
         
-        if image_url.startswith("http://") or image_url.startswith("https://"):
+        if _is_remote_url(image_url):
             img = read_image_from_url(image_url)
         else:
-            clean_url = image_url
-            if clean_url.startswith("/media/"):
-                clean_url = clean_url.replace("/media/", "", 1)
-            elif clean_url.startswith("media/"):
-                clean_url = clean_url.replace("media/", "", 1)
-            clean_url = clean_url.lstrip("/")
-            
-            media_path = os.path.join(MEDIA_ROOT, clean_url)
+            media_path = _resolve_local_media_path(image_url)
             img = read_image_from_disk(media_path)
             
         faces = face_app.get(img)
@@ -67,15 +83,35 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
             
         embedding = faces[0].embedding
         
-        values_to_update = {"face_encoding": embedding}
-        if user_id:
-            values_to_update["user_id"] = user_id
-            
-        db.execute(
-            update(BiometricIdentityModel)
-            .where(BiometricIdentityModel.email == email)
-            .values(**values_to_update)
-        )
+        if not user_id:
+            row = db.execute(
+                text("SELECT id FROM accounts_user WHERE email = :email LIMIT 1"),
+                {"email": email},
+            ).fetchone()
+            if row:
+                user_id = str(row[0])
+
+        existing_identity = db.execute(
+            select(BiometricIdentityModel).where(BiometricIdentityModel.email == email)
+        ).scalar_one_or_none()
+
+        if existing_identity:
+            values_to_update = {"face_encoding": embedding}
+            if user_id:
+                values_to_update["user_id"] = user_id
+            db.execute(
+                update(BiometricIdentityModel)
+                .where(BiometricIdentityModel.email == email)
+                .values(**values_to_update)
+            )
+        else:
+            db.add(
+                BiometricIdentityModel(
+                    email=email,
+                    user_id=user_id,
+                    face_encoding=embedding,
+                )
+            )
         db.commit()
         print(f"Successfully updated biometric encoding for {email}")
         
@@ -92,17 +128,10 @@ def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, cons
         db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FACES_DETECTED'))
         db.commit()
         
-        if media_url.startswith("http://") or media_url.startswith("https://"):
+        if _is_remote_url(media_url):
             img = read_image_from_url(media_url)
         else:
-            clean_file = media_url
-            if clean_file.startswith("/media/"):
-                clean_file = clean_file.replace("/media/", "", 1)
-            elif clean_file.startswith("media/"):
-                clean_file = clean_file.replace("media/", "", 1)
-            clean_file = clean_file.lstrip("/")
-            
-            media_path = os.path.join(MEDIA_ROOT, clean_file)
+            media_path = _resolve_local_media_path(media_url)
             img = read_image_from_disk(media_path)
             
         faces = face_app.get(img)
@@ -134,7 +163,7 @@ def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, cons
             
             query = select(BiometricIdentityModel).where(BiometricIdentityModel.user_id.isnot(None)).where(BiometricIdentityModel.face_encoding.isnot(None))
             
-            if consented_user_ids is not None:
+            if consented_user_ids:
                 query = query.where(cast(BiometricIdentityModel.user_id, String).in_(consented_user_ids))
                 
             closest_match = db.execute(

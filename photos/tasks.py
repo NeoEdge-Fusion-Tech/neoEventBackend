@@ -31,18 +31,31 @@ def extract_faces_from_photos(photo_ids):
             url = str(photo.media_file)
         photo_data.append({"id": str(photo.id), "url": url})
     
-    # Fetch users who consented for this event
-    consented_user_ids = list(EventRegistration.objects.filter(
-        event_id=event_id, 
-        ai_consent=True, 
-        attendee__user__isnull=False
-    ).values_list("attendee__user_id", flat=True))
+    # Fetch users who consented for this event (via linked AttendeeProfile or attendee_email)
+    consented_regs = EventRegistration.objects.filter(
+        event_id=event_id,
+        ai_consent=True,
+    )
+    reg_user_ids = set(
+        str(uid) for uid in consented_regs.filter(attendee__user__isnull=False)
+        .values_list("attendee__user_id", flat=True)
+    )
+    reg_emails = list(
+        consented_regs.exclude(attendee_email__isnull=True)
+        .exclude(attendee_email="")
+        .values_list("attendee_email", flat=True)
+    )
+    if reg_emails:
+        email_user_ids = User.objects.filter(email__in=reg_emails).values_list("id", flat=True)
+        reg_user_ids.update(str(uid) for uid in email_user_ids)
+
+    consented_user_ids = list(reg_user_ids) if reg_user_ids else None
 
     try:
         payload = {
             'photos': photo_data,
             'event_id': event_id,
-            'consented_user_ids': [str(uid) for uid in consented_user_ids]
+            'consented_user_ids': consented_user_ids
         }
         
         response = requests.post(FASTAPI_PROCESS_BATCH_URL, json=payload, timeout=10)

@@ -57,10 +57,15 @@ class PhotoUploadView(generics.CreateAPIView):
             id=self.kwargs["event_id"]
         )
 
-        serializer.save(
+        photo = serializer.save(
             event=event,
             uploader=self.request.user,
         )
+        try:
+            from core.sqs import dispatch_task
+            dispatch_task("extract_faces_from_photos", {"photo_ids": [str(photo.id)]})
+        except Exception as e:
+            logger.warning(f"Failed to dispatch AI task for single photo {photo.id}: {e}")
 
 
 @extend_schema(
@@ -228,12 +233,13 @@ class PersonalGalleryZipView(APIView):
     permission_classes = [IsAuthenticated]
     
     def get(self, request, event_id):
+        import urllib.request
         photo_ids_param = request.query_params.get("photo_ids")
-        mapped_photos = Photo.objects.filter(event_id=event_id, mapped_users__user=request.user)
-
         if photo_ids_param:
-            photo_ids = [pid.strip() for pid in photo_ids_param.split(",")]
-            mapped_photos = mapped_photos.filter(id__in=photo_ids)
+            photo_ids = [pid.strip() for pid in photo_ids_param.split(",") if pid.strip()]
+            mapped_photos = Photo.objects.filter(event_id=event_id, id__in=photo_ids)
+        else:
+            mapped_photos = Photo.objects.filter(event_id=event_id, mapped_users__user=request.user)
             
         if not mapped_photos.exists():
             return Response({"detail": "No personal photos found."}, status=404)
@@ -245,28 +251,67 @@ class PersonalGalleryZipView(APIView):
                 file_field = photo.raw_media_file if photo.raw_media_file else photo.media_file
                 if not file_field:
                     continue
-                file_name = file_field.name.split('/')[-1]
+                raw_name = str(file_field.name)
+                file_name = raw_name.split('/')[-1].split('?')[0] or f"photo_{photo.id}.jpg"
                 
                 try:
-                    with file_field.open('rb') as f:
-                        file_bytes = f.read()
-                        if '.' not in file_name:
-                            if file_bytes.startswith(b'\xff\xd8'):
-                                file_name += '.jpg'
-                            elif file_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
-                                file_name += '.png'
-                            elif file_bytes.startswith(b'GIF8'):
-                                file_name += '.gif'
-                            else:
-                                file_name += '.jpg'
-                        zip_file.writestr(file_name, file_bytes)
+                    if raw_name.startswith(("http://", "https://")):
+                        with urllib.request.urlopen(raw_name, timeout=15) as resp:
+                            file_bytes = resp.read()
+                    else:
+                        with file_field.open('rb') as f:
+                            file_bytes = f.read()
+                    if '.' not in file_name:
+                        if file_bytes.startswith(b'\xff\xd8'):
+                            file_name += '.jpg'
+                        elif file_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+                            file_name += '.png'
+                        elif file_bytes.startswith(b'GIF8'):
+                            file_name += '.gif'
+                        else:
+                            file_name += '.jpg'
+                    zip_file.writestr(file_name, file_bytes)
                 except Exception as e:
-                    print(f"Failed to zip {file_name}: {e}")
+                    logger.warning(f"Failed to zip {file_name}: {e}")
                     
         # 3. Return as response
         response = HttpResponse(zip_buffer.getvalue(), content_type="application/zip")
         response["Content-Disposition"] = f'attachment; filename="neoevents_gallery_{event_id}.zip"'
         return response
+
+
+@extend_schema(
+    tags=["Photos"],
+    summary="Get total AI-mapped photo count for current user",
+)
+class UserPhotoCountView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from ..models import UserPhoto
+        count = UserPhoto.objects.filter(user=request.user).count()
+        return Response({"count": count})
+
+
+@extend_schema(
+    tags=["Photos"],
+    summary="List photos uploaded by a photographer",
+)
+class PhotographerPhotoListView(generics.ListAPIView):
+    serializer_class = PhotoSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = Photo.objects.select_related("uploader", "event")
+        event_id = self.request.query_params.get("event_id")
+        photographer_username = self.request.query_params.get("photographer_username")
+        if photographer_username:
+            qs = qs.filter(uploader__username=photographer_username)
+        else:
+            qs = qs.filter(uploader=self.request.user)
+        if event_id:
+            qs = qs.filter(event_id=event_id)
+        return qs
 
 
 @extend_schema(
@@ -311,7 +356,7 @@ class GeneratePresignedUrlView(APIView):
             
         try:
             presigned_data = generate_bulk_presigned_upload_urls(
-                event_name=event.name,
+                event_name=event.title,
                 event_id=str(event.id),
                 files=files
             )
@@ -342,11 +387,7 @@ class ConfirmBulkS3UploadView(APIView):
             Photo(
                 event=event,
                 uploader=request.user,
-                # We save the full S3 URL directly to the media_file field.
-                # Assuming media_file is a FileField, passing the URL as a string can work,
-                # or you may need to adjust the model to use URLField if not using django-storages.
                 media_file=url
-
             )
             for url in full_urls
         ]
@@ -354,7 +395,7 @@ class ConfirmBulkS3UploadView(APIView):
         created_photos = Photo.objects.bulk_create(photos_to_create)
         
         # Trigger Celery/SQS Task with the new photo IDs
-        photo_ids = [p.id for p in created_photos]
+        photo_ids = [str(p.id) for p in created_photos]
         from core.sqs import dispatch_task
         dispatch_task("extract_faces_from_photos", {"photo_ids": photo_ids})
         
@@ -363,15 +404,6 @@ class ConfirmBulkS3UploadView(APIView):
             "message": f"{len(photo_ids)} photos confirmed and queued for AI mapping."
         })
 
-    from django.conf import settings
-    import logging
-    logger = logging.getLogger(__name__)
-    
-    # Conditionally import cloudinary if available
-    try:
-        import cloudinary.uploader
-    except ImportError:
-        cloudinary = None
 
 class RawBytesParser(BaseParser):
     """
@@ -390,14 +422,18 @@ from rest_framework.parsers import MultiPartParser, FormParser
     description="Intercepts PUT requests in local development to simulate S3 direct uploads."
 )
 class CloudinaryUploadView(APIView):
+    def initialize_request(self, request, *args, **kwargs):
+        self.request = request
+        return super().initialize_request(request, *args, **kwargs)
+
     def get_permissions(self):
-        if self.request.method == 'PUT':
+        if getattr(self, 'request', None) and getattr(self.request, 'method', None) == 'PUT':
             return []
         from rest_framework.permissions import IsAuthenticated
         return [IsAuthenticated()]
 
     def get_parsers(self):
-        if self.request.method == 'PUT':
+        if getattr(self, 'request', None) and getattr(self.request, 'method', None) == 'PUT':
             return [RawBytesParser()]
         return [MultiPartParser(), FormParser()]
 

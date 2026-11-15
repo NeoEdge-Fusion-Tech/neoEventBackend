@@ -1,13 +1,13 @@
 from rest_framework.permissions import BasePermission
 
-from events.models import EventVendor
+from events.models import Event, EventVendor
 
 
 class CanUploadPhotos(BasePermission):
 
     message = (
         "Only confirmed photographers assigned "
-        "to this event can upload photos."
+        "to this event or the event owner can upload photos."
     )
 
     def has_permission(self, request, view):
@@ -16,6 +16,12 @@ class CanUploadPhotos(BasePermission):
 
         if not request.user.is_authenticated:
             return False
+
+        if getattr(request.user, "role", None) == "ADMIN":
+            return True
+
+        if Event.objects.filter(id=event_id, owner=request.user).exists():
+            return True
 
         return EventVendor.objects.filter(
             event_id=event_id,

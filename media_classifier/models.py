@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Float, DateTime
+from sqlalchemy import Column, String, Float, DateTime, BigInteger
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from pgvector.sqlalchemy import Vector
 from .database import Base
@@ -23,7 +23,7 @@ class PhotoFaceModel(Base):
 
 class BiometricIdentityModel(Base):
     __tablename__ = 'accounts_biometricidentity'
-    id = Column(UUID(as_uuid=True), primary_key=True)
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
     email = Column(String(254), unique=True)
     user_id = Column(UUID(as_uuid=True)) 
     face_encoding = Column(Vector(512))

@@ -11,11 +11,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "core.settings")
 django.setup()
 
-from accounts.models import User
+from accounts.models import User, BiometricIdentity
 from events.models import Event
 from tickets.models import EventRegistration
 from photos.models.photo import Photo, UserPhoto
-from classifier_service.tasks import task_run_attendee_scan, task_generate_embeddings
+from accounts.tasks import process_biometric_image
+from photos.tasks import extract_faces_from_photos
 
 def download_image(url, filename):
     if not os.path.exists(filename):
@@ -51,7 +52,7 @@ def run_e2e_test():
     event = Event.objects.create(
         title="AI Test Event",
         description="Testing AI Pipeline",
-        creator=owner
+        owner=owner
     )
     
     attendee_profile = attendee.attendee_profile
@@ -59,25 +60,20 @@ def run_e2e_test():
     registration = EventRegistration.objects.create(
         event=event,
         attendee=attendee_profile,
+        attendee_email=user_email,
+        ai_consent=True,
     )
 
     # 3. Upload Selfie and Trigger Scan
     print("Uploading Selfie and triggering Attendee Scan...")
-    # Read the selfie image
     with open(selfie_path, 'rb') as f:
         selfie_data = f.read()
     
-    # Normally this is triggered via an API endpoint, but we can call the Celery task directly for E2E
-    # We will save the selfie to the attendee's profile
     attendee.reference_image.save('selfie.jpg', SimpleUploadedFile('selfie.jpg', selfie_data))
     attendee.save()
 
-    # Create a local copy to use for the temp_selfie_path
-    with open('temp_selfie.jpg', 'wb') as f:
-        f.write(selfie_data)
-
-    scan_result = task_run_attendee_scan(attendee.id, 'temp_selfie.jpg')
-    print(f"Attendee Scan Task Result: {scan_result}")
+    BiometricIdentity.objects.get_or_create(email=user_email, defaults={"user": attendee})
+    process_biometric_image(user_email, attendee.reference_image.url, user_id=str(attendee.id))
 
     # 4. Upload Event Photo
     print("Uploading Event Photo...")
@@ -92,8 +88,7 @@ def run_e2e_test():
 
     # 5. Trigger Photo Embedding Generation
     print("Triggering Photo Embedding Task...")
-    photo_result = task_generate_embeddings(photo.id)
-    print(f"Photo Embedding Task Result: {photo_result}")
+    extract_faces_from_photos([str(photo.id)])
 
     # Give Celery/FastAPI some time to process if it's asynchronous
     print("Waiting for AI processing (5 seconds)...")
