@@ -112,6 +112,14 @@ class PasswordChangeSerializer(serializers.Serializer):
         style={"input_type": "password"},
     )
 
+    def to_internal_value(self, data):
+        if isinstance(data, dict) or hasattr(data, "keys"):
+            data_copy = dict(data.items()) if hasattr(data, "items") else dict(data)
+            if "current_password" not in data_copy and "old_password" in data_copy:
+                data_copy["current_password"] = data_copy["old_password"]
+            data = data_copy
+        return super().to_internal_value(data)
+
     def validate_current_password(self, value: str) -> str:
         user: User = self.context["request"].user
         if not user.check_password(value):
