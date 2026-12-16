@@ -11,11 +11,21 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 from urllib.parse import quote_plus
 
-DB_NAME = os.getenv("DB_NAME", "neoE_db")
-DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "")
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = os.getenv("DB_PORT", "5432")
+ENV = os.getenv("ENV", "local")
+IS_LOCAL = ENV == "local"
+
+if IS_LOCAL:
+    DB_NAME = os.getenv("LOCAL_DB_NAME") or os.getenv("DB_NAME", "neoE_db")
+    DB_USER = os.getenv("LOCAL_DB_USER") or os.getenv("DB_USER", "postgres")
+    DB_PASSWORD = os.getenv("LOCAL_DB_PASSWORD") or os.getenv("DB_PASSWORD", "")
+    DB_HOST = os.getenv("LOCAL_DB_HOST") or os.getenv("DB_HOST", "localhost")
+    DB_PORT = os.getenv("LOCAL_DB_PORT") or os.getenv("DB_PORT", "5432")
+else:
+    DB_NAME = os.getenv("DB_NAME", "neoE_db")
+    DB_USER = os.getenv("DB_USER", "postgres")
+    DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+    DB_HOST = os.getenv("DB_HOST", "localhost")
+    DB_PORT = os.getenv("DB_PORT", "5432")
 
 # URL-encode the user and password in case they contain special characters like '@'
 safe_user = quote_plus(DB_USER)

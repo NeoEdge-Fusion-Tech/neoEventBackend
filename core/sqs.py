@@ -13,12 +13,16 @@ def dispatch_task(task_name: str, payload: dict):
     """
     if getattr(settings, 'USE_SQS', False):
         try:
-            sqs_client = boto3.client(
-                'sqs',
-                aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-                region_name=settings.AWS_S3_REGION_NAME,
-            )
+            client_kwargs = {
+                'aws_access_key_id': settings.AWS_ACCESS_KEY_ID,
+                'aws_secret_access_key': settings.AWS_SECRET_ACCESS_KEY,
+                'region_name': settings.AWS_S3_REGION_NAME,
+            }
+            endpoint_url = getattr(settings, 'AWS_SQS_ENDPOINT_URL', None)
+            if endpoint_url:
+                client_kwargs['endpoint_url'] = endpoint_url
+
+            sqs_client = boto3.client('sqs', **client_kwargs)
             
             queue_url = settings.AWS_SQS_QUEUE_URL
             message_body = json.dumps({

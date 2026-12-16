@@ -19,6 +19,8 @@ from decouple import config
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+ENV = config('ENV', default='local')
+IS_LOCAL = (ENV == 'local')
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
@@ -27,9 +29,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = config('SECRET_KEY', default='django-insecure-^-mnk2$+t6=)n#hv*e19n=#i!pu$hu2g%&%d&nxob8td9d5*0$')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = config('DEBUG', default=True, cast=bool)
+DEBUG = config('DEBUG', default=IS_LOCAL, cast=bool)
 
-ALLOWED_HOSTS = [h.strip() for h in config('ALLOWED_HOSTS', default='*').split(',') if h.strip()]
+ALLOWED_HOSTS = [
+    h.strip() for h in config(
+        'ALLOWED_HOSTS',
+        default='*' if IS_LOCAL else 'localhost,127.0.0.1'
+    ).split(',') if h.strip()
+]
 
 
 # custom user
@@ -191,8 +198,11 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # DEFAULT_PK_FIELD = "core.fields.UUIDPrimaryKeyField"
 
 # Celery Configuration
-CELERY_BROKER_URL = config('REDIS_URL', default='redis://localhost:6379/0')
-CELERY_RESULT_BACKEND = config('REDIS_URL', default='redis://localhost:6379/0')
+if IS_LOCAL:
+    CELERY_BROKER_URL = config('LOCAL_REDIS_URL', default=config('REDIS_URL', default='redis://localhost:6379/0'))
+else:
+    CELERY_BROKER_URL = config('REDIS_URL', default='redis://localhost:6379/0')
+CELERY_RESULT_BACKEND = CELERY_BROKER_URL
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
@@ -202,15 +212,15 @@ CELERY_TIMEZONE = 'UTC'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-import sys
-TESTING = 'test' in sys.argv or any('pytest' in arg for arg in sys.argv)
-USE_SQLITE_TESTS = config('USE_SQLITE_TESTS', default=False, cast=bool)
-
-if TESTING and USE_SQLITE_TESTS:
+if IS_LOCAL:
     DATABASES = {
         'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': config('LOCAL_DB_NAME', default=config('DB_NAME', default='neoE_db')),
+            'USER': config('LOCAL_DB_USER', default=config('DB_USER', default='postgres')),
+            'PASSWORD': config('LOCAL_DB_PASSWORD', default=config('DB_PASSWORD', default='')),
+            'HOST': config('LOCAL_DB_HOST', default=config('DB_HOST', default='localhost')),
+            'PORT': config('LOCAL_DB_PORT', default=config('DB_PORT', default='5432')),
         }
     }
 else:
@@ -277,91 +287,48 @@ AUTH_COOKIE_SAMESITE = config('AUTH_COOKIE_SAMESITE', default="Lax")
 AUTH_COOKIE_PATH = "/"
 
 
-# ── Email Settings (Resend SMTP Configuration) ───────────────────────────────
-EMAIL_BACKEND = config('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
-EMAIL_HOST = 'smtp.resend.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
-EMAIL_HOST_USER = 'resend'
-EMAIL_HOST_PASSWORD = config('RESEND_API_KEY', '')
-DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', 'NeoEvent <onboarding@resend.dev>')
-SUPPORT_EMAIL = config('SUPPORT_EMAIL', 'support@neoevents.com')
+# ── Internal AI Microservice Auth ─────────────────────
+AI_INTERNAL_API_KEY = config("AI_INTERNAL_API_KEY", default="")
+
+# ── Frontend Integration ───────────────────────────────
+FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173")
+
 
 # ── Payment Settings ────────────────────────────────────────────────────────
-PAYMENT_GATEWAY = config('PAYMENT_GATEWAY', 'paystack')
-PAYSTACK_SECRET_KEY = config('PAYSTACK_SECRET_KEY', '')
+PAYMENT_GATEWAY = config('PAYMENT_GATEWAY', default='paystack')
+PAYSTACK_SECRET_KEY = config('PAYSTACK_SECRET_KEY', default='')
 
-ENV = config('ENV', default='local')
-USE_S3 = (ENV == 'production')  # Use S3 in production
+# ── Object Storage (Local MinIO/LocalStack or Filesystem vs Cloud S3/Cloudinary) ──
+USE_CLOUDINARY = False
 
-if USE_S3:
-    # ── AWS S3 (Production) ────────────────────────────────────────
-    AWS_ACCESS_KEY_ID       = config("AWS_ACCESS_KEY_ID",       default="")
-    AWS_SECRET_ACCESS_KEY   = config("AWS_SECRET_ACCESS_KEY",   default="")
-    AWS_STORAGE_BUCKET_NAME = config("AWS_STORAGE_BUCKET_NAME", default="")
-    AWS_S3_REGION_NAME      = config("AWS_S3_REGION_NAME",      default="us-east-1")
+if IS_LOCAL:
+    USE_S3 = config('LOCAL_USE_S3', default=False, cast=bool)
+    if USE_S3:
+        AWS_ACCESS_KEY_ID = config('LOCAL_S3_ACCESS_KEY_ID', default='minioadmin')
+        AWS_SECRET_ACCESS_KEY = config('LOCAL_S3_SECRET_ACCESS_KEY', default='minioadmin')
+        AWS_STORAGE_BUCKET_NAME = config('LOCAL_S3_BUCKET_NAME', default='neoevent-local')
+        AWS_S3_REGION_NAME = config('LOCAL_S3_REGION_NAME', default='us-east-1')
+        AWS_S3_ENDPOINT_URL = config('LOCAL_S3_ENDPOINT_URL', default='http://localhost:9000')
+        AWS_S3_PUBLIC_ENDPOINT_URL = config('LOCAL_S3_PUBLIC_URL', default=AWS_S3_ENDPOINT_URL)
+        AWS_S3_USE_SSL = AWS_S3_ENDPOINT_URL.startswith('https://')
+        AWS_S3_FILE_OVERWRITE = False
+        AWS_DEFAULT_ACL = None
+        AWS_QUERYSTRING_AUTH = False
 
-    AWS_S3_CUSTOM_DOMAIN = f"{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com"
-    AWS_S3_FILE_OVERWRITE = False
-    AWS_DEFAULT_ACL       = None           # let the bucket policy control access
-    AWS_QUERYSTRING_AUTH  = False          # generate public (non-signed) URLs
-
-    MEDIA_URL = f"https://{AWS_S3_CUSTOM_DOMAIN}/media/"
-
-    STORAGES = {
-        "default": {
-            "BACKEND": "core.storage.PassthroughS3Storage",
-            "OPTIONS": {
-                "location": "media",
-            },
-        },
-        "staticfiles": {
-            "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
-        },
-    }
-else:
-    # ── Cloudinary (Development / Staging) or Local Filesystem ──────
-    CLOUDINARY_CLOUD_NAME = config("CLOUDINARY_CLOUD_NAME", default="")
-    CLOUDINARY_API_KEY    = config("CLOUDINARY_API_KEY",    default="")
-    CLOUDINARY_API_SECRET = config("CLOUDINARY_API_SECRET", default="")
-
-    has_cloudinary_creds = (
-        CLOUDINARY_CLOUD_NAME and CLOUDINARY_CLOUD_NAME != "your_cloud_name" and
-        CLOUDINARY_API_KEY and CLOUDINARY_API_KEY != "your_api_key" and
-        CLOUDINARY_API_SECRET and CLOUDINARY_API_SECRET != "your_api_secret"
-    )
-
-    # Use Cloudinary when ENV is dev
-    USE_CLOUDINARY = (ENV == 'dev') and has_cloudinary_creds
-
-    if USE_CLOUDINARY:
-        import cloudinary
-
-        CLOUDINARY_STORAGE = {
-            "CLOUD_NAME": CLOUDINARY_CLOUD_NAME,
-            "API_KEY":    CLOUDINARY_API_KEY,
-            "API_SECRET": CLOUDINARY_API_SECRET,
-        }
-
-        cloudinary.config(
-            cloud_name = CLOUDINARY_CLOUD_NAME,
-            api_key    = CLOUDINARY_API_KEY,
-            api_secret = CLOUDINARY_API_SECRET,
-            secure     = True,
-        )
-
-        MEDIA_URL = "/cloudinary-media/"
+        MEDIA_URL = f"{AWS_S3_PUBLIC_ENDPOINT_URL.rstrip('/')}/{AWS_STORAGE_BUCKET_NAME}/media/"
 
         STORAGES = {
             "default": {
-                "BACKEND": "core.storage.PassthroughCloudinaryStorage",
+                "BACKEND": "core.storage.PassthroughS3Storage",
+                "OPTIONS": {
+                    "location": "media",
+                },
             },
             "staticfiles": {
                 "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
             },
         }
     else:
-        # ── Local File System Storage (Fallback/Development) ──────────
         MEDIA_URL = "/media/"
         MEDIA_ROOT = BASE_DIR / "media"
 
@@ -373,15 +340,120 @@ else:
                 "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
             },
         }
+else:
+    USE_S3 = config('USE_S3', default=True, cast=bool)
+    AWS_S3_ENDPOINT_URL = None
+
+    if USE_S3:
+        AWS_ACCESS_KEY_ID = config("AWS_ACCESS_KEY_ID", default="")
+        AWS_SECRET_ACCESS_KEY = config("AWS_SECRET_ACCESS_KEY", default="")
+        AWS_STORAGE_BUCKET_NAME = config("AWS_STORAGE_BUCKET_NAME", default="")
+        AWS_S3_REGION_NAME = config("AWS_S3_REGION_NAME", default="us-east-1")
+
+        AWS_S3_CUSTOM_DOMAIN = f"{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com"
+        AWS_S3_FILE_OVERWRITE = False
+        AWS_DEFAULT_ACL = None
+        AWS_QUERYSTRING_AUTH = False
+
+        MEDIA_URL = f"https://{AWS_S3_CUSTOM_DOMAIN}/media/"
+
+        STORAGES = {
+            "default": {
+                "BACKEND": "core.storage.PassthroughS3Storage",
+                "OPTIONS": {
+                    "location": "media",
+                },
+            },
+            "staticfiles": {
+                "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+            },
+        }
+    else:
+        CLOUDINARY_CLOUD_NAME = config("CLOUDINARY_CLOUD_NAME", default="")
+        CLOUDINARY_API_KEY = config("CLOUDINARY_API_KEY", default="")
+        CLOUDINARY_API_SECRET = config("CLOUDINARY_API_SECRET", default="")
+
+        has_cloudinary_creds = (
+            CLOUDINARY_CLOUD_NAME and CLOUDINARY_CLOUD_NAME != "your_cloud_name" and
+            CLOUDINARY_API_KEY and CLOUDINARY_API_KEY != "your_api_key" and
+            CLOUDINARY_API_SECRET and CLOUDINARY_API_SECRET != "your_api_secret"
+        )
+        USE_CLOUDINARY = bool(has_cloudinary_creds)
+
+        if USE_CLOUDINARY:
+            import cloudinary
+
+            CLOUDINARY_STORAGE = {
+                "CLOUD_NAME": CLOUDINARY_CLOUD_NAME,
+                "API_KEY": CLOUDINARY_API_KEY,
+                "API_SECRET": CLOUDINARY_API_SECRET,
+            }
+
+            cloudinary.config(
+                cloud_name=CLOUDINARY_CLOUD_NAME,
+                api_key=CLOUDINARY_API_KEY,
+                api_secret=CLOUDINARY_API_SECRET,
+                secure=True,
+            )
+
+            MEDIA_URL = "/cloudinary-media/"
+
+            STORAGES = {
+                "default": {
+                    "BACKEND": "core.storage.PassthroughCloudinaryStorage",
+                },
+                "staticfiles": {
+                    "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+                },
+            }
+        else:
+            MEDIA_URL = "/media/"
+            MEDIA_ROOT = BASE_DIR / "media"
+
+            STORAGES = {
+                "default": {
+                    "BACKEND": "core.storage.PassthroughFileSystemStorage",
+                },
+                "staticfiles": {
+                    "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+                },
+            }
+
+# ── Queue / Background Tasks (LocalStack SQS / ElasticMQ or Celery vs AWS SQS) ──
+if IS_LOCAL:
+    USE_SQS = config("LOCAL_USE_SQS", default=False, cast=bool)
+    AWS_SQS_ENDPOINT_URL = config("LOCAL_SQS_ENDPOINT_URL", default="http://localhost:4566")
+    AWS_SQS_QUEUE_URL = config("LOCAL_SQS_QUEUE_URL", default="http://localhost:4566/000000000000/neoevent-queue")
+    if USE_SQS and not USE_S3:
+        AWS_ACCESS_KEY_ID = config("LOCAL_SQS_ACCESS_KEY_ID", default="test")
+        AWS_SECRET_ACCESS_KEY = config("LOCAL_SQS_SECRET_ACCESS_KEY", default="test")
+        AWS_S3_REGION_NAME = config("LOCAL_SQS_REGION_NAME", default="us-east-1")
+else:
+    USE_SQS = config("USE_SQS", default=True, cast=bool)
+    AWS_SQS_ENDPOINT_URL = None
+    AWS_SQS_QUEUE_URL = config("AWS_SQS_QUEUE_URL", default="")
 
 
-# Duplicate USE_CLOUDINARY definition removed
-USE_SQS = config("USE_SQS", default=False, cast=bool)
-AWS_SQS_QUEUE_URL = config("AWS_SQS_QUEUE_URL", default="")
+# ── Email Settings ──────────────────────────────────────────────────────────
+if IS_LOCAL:
+    EMAIL_BACKEND = config(
+        'LOCAL_EMAIL_BACKEND',
+        default=config('EMAIL_BACKEND', default='django.core.mail.backends.console.EmailBackend'),
+    )
+    EMAIL_HOST = config('LOCAL_EMAIL_HOST', default='localhost')
+    EMAIL_PORT = config('LOCAL_EMAIL_PORT', default=1025, cast=int)
+    EMAIL_USE_TLS = config('LOCAL_EMAIL_USE_TLS', default=False, cast=bool)
+    EMAIL_HOST_USER = config('LOCAL_EMAIL_HOST_USER', default='')
+    EMAIL_HOST_PASSWORD = config('LOCAL_EMAIL_HOST_PASSWORD', default='')
+else:
+    EMAIL_BACKEND = config('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
+    EMAIL_HOST = config('EMAIL_HOST', default='smtp.resend.com')
+    EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
+    EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
+    EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='resend')
+    EMAIL_HOST_PASSWORD = config('RESEND_API_KEY', default='')
 
-# ── Internal AI Microservice Auth ─────────────────────
-AI_INTERNAL_API_KEY = config("AI_INTERNAL_API_KEY", default="")
+DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='NeoEvent <onboarding@resend.dev>')
+SUPPORT_EMAIL = config('SUPPORT_EMAIL', default='support@neoevents.com')
 
-# ── Frontend Integration ───────────────────────────────
-FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173")
 

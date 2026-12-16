@@ -34,14 +34,18 @@ def generate_bulk_presigned_upload_urls(event_name: str, event_id: str, files: l
             })
         return responses
 
-    # Production Branch (AWS S3)
-    s3_client = boto3.client(
-        's3',
-        aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-        region_name=settings.AWS_S3_REGION_NAME,
-        config=boto3.session.Config(signature_version='s3v4')
-    )
+    # Production / Local S3-Compatible (MinIO / LocalStack) Branch
+    endpoint_url = getattr(settings, 'AWS_S3_PUBLIC_ENDPOINT_URL', None) or getattr(settings, 'AWS_S3_ENDPOINT_URL', None)
+    client_kwargs = {
+        'aws_access_key_id': settings.AWS_ACCESS_KEY_ID,
+        'aws_secret_access_key': settings.AWS_SECRET_ACCESS_KEY,
+        'region_name': settings.AWS_S3_REGION_NAME,
+        'config': boto3.session.Config(signature_version='s3v4'),
+    }
+    if endpoint_url:
+        client_kwargs['endpoint_url'] = endpoint_url
+
+    s3_client = boto3.client('s3', **client_kwargs)
     
     bucket_name = settings.AWS_STORAGE_BUCKET_NAME
     region = settings.AWS_S3_REGION_NAME
@@ -64,7 +68,10 @@ def generate_bulk_presigned_upload_urls(event_name: str, event_id: str, files: l
         )
         
         # Calculate the final permanent public URL of the object
-        full_url = f"https://{bucket_name}.s3.{region}.amazonaws.com/{object_key}"
+        if endpoint_url:
+            full_url = f"{endpoint_url.rstrip('/')}/{bucket_name}/{object_key}"
+        else:
+            full_url = f"https://{bucket_name}.s3.{region}.amazonaws.com/{object_key}"
         
         responses.append({
             "presigned_url": presigned_url,

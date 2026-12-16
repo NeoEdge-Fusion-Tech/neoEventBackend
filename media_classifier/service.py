@@ -28,6 +28,16 @@ ALLOWED_MEDIA_HOSTS = {
 }
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(25 * 1024 * 1024)))  # 25 MB cap
 
+ENV = os.getenv("ENV", "local")
+IS_LOCAL = ENV == "local"
+LOCAL_S3_ENDPOINT_URL = os.getenv("LOCAL_S3_ENDPOINT_URL", "").rstrip("/")
+LOCAL_S3_PUBLIC_URL = os.getenv("LOCAL_S3_PUBLIC_URL", "").rstrip("/")
+_LOCAL_S3_ALLOWED_HOSTS = {
+    urllib.parse.urlparse(u).hostname.lower()
+    for u in (LOCAL_S3_ENDPOINT_URL, LOCAL_S3_PUBLIC_URL)
+    if u and urllib.parse.urlparse(u).hostname
+}
+
 _face_app = None
 _face_app_lock = threading.Lock()
 
@@ -49,13 +59,30 @@ def get_face_app() -> FaceAnalysis:
     return _face_app
 
 
+def _rewrite_local_s3_url(image_url: str) -> str:
+    """In ENV=local Docker, rewrite public MinIO URL (localhost:9000) to internal endpoint (minio:9000)."""
+    if IS_LOCAL and LOCAL_S3_PUBLIC_URL and LOCAL_S3_ENDPOINT_URL:
+        if image_url.startswith(LOCAL_S3_PUBLIC_URL + "/") or image_url == LOCAL_S3_PUBLIC_URL:
+            return LOCAL_S3_ENDPOINT_URL + image_url[len(LOCAL_S3_PUBLIC_URL):]
+    return image_url
+
+
 def _validate_remote_url(image_url: str) -> None:
-    """Prevent SSRF by allowing only public http/https URLs (and optional host allowlist)."""
+    """Prevent SSRF by allowing only public http/https URLs (plus configured local MinIO in ENV=local)."""
     parsed = urllib.parse.urlparse(image_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Unsupported URL scheme or missing host: {image_url}")
 
     hostname = parsed.hostname.lower()
+
+    # Explicitly allow the configured local S3/MinIO endpoint when running ENV=local
+    if IS_LOCAL and LOCAL_S3_ENDPOINT_URL:
+        local_parsed = urllib.parse.urlparse(LOCAL_S3_ENDPOINT_URL)
+        local_port = local_parsed.port or (443 if local_parsed.scheme == "https" else 80)
+        req_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if hostname == (local_parsed.hostname or "").lower() and req_port == local_port:
+            return
+
     if ALLOWED_MEDIA_HOSTS and hostname not in ALLOWED_MEDIA_HOSTS:
         raise ValueError(f"Host '{hostname}' is not in ALLOWED_MEDIA_HOSTS")
 
@@ -80,9 +107,10 @@ def read_image_from_disk(file_path: str):
 
 
 def read_image_from_url(image_url: str):
-    _validate_remote_url(image_url)
+    fetch_url = _rewrite_local_s3_url(image_url)
+    _validate_remote_url(fetch_url)
     try:
-        req = urllib.request.Request(image_url, headers={"User-Agent": "NeoEvent-AI/1.0"})
+        req = urllib.request.Request(fetch_url, headers={"User-Agent": "NeoEvent-AI/1.0"})
         with urllib.request.urlopen(req, timeout=15) as response:
             raw_bytes = response.read(MAX_IMAGE_BYTES + 1)
             if len(raw_bytes) > MAX_IMAGE_BYTES:
@@ -90,10 +118,10 @@ def read_image_from_url(image_url: str):
         arr = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
-            raise ValueError(f"Could not decode image at {image_url}")
+            raise ValueError(f"Could not decode image at {fetch_url}")
         return img
     except Exception as e:
-        raise ValueError(f"Failed to fetch or decode image from {image_url}: {e}") from e
+        raise ValueError(f"Failed to fetch or decode image from {fetch_url}: {e}") from e
 
 
 def _is_remote_url(url: str) -> bool:

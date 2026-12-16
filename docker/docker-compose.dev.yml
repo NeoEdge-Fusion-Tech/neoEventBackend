@@ -10,9 +10,9 @@ services:
     #   dockerfile: docker/Dockerfile.postgres
     container_name: neoevents_db_dev
     environment:
-      POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env.dev}
-      POSTGRES_DB: ${DB_NAME:-neoE_db}
+      POSTGRES_USER: ${LOCAL_DB_USER:-${DB_USER:-postgres}}
+      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:-${DB_PASSWORD:?DB_PASSWORD or LOCAL_DB_PASSWORD must be set in .env.dev}}
+      POSTGRES_DB: ${LOCAL_DB_NAME:-${DB_NAME:-neoE_db}}
     ports:
       - "${HOST_DB_PORT:-5434}:5432"
     volumes:
@@ -20,7 +20,7 @@ services:
     networks:
       - neoevents_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-neoE_db}"]
+      test: ["CMD-SHELL", "pg_isready -U ${LOCAL_DB_USER:-${DB_USER:-postgres}} -d ${LOCAL_DB_NAME:-${DB_NAME:-neoE_db}}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -62,6 +62,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      minio:
+        condition: service_started
+      elasticmq:
+        condition: service_started
+      mailpit:
+        condition: service_started
     restart: "no"
 
   celery:
@@ -108,6 +114,44 @@ services:
         condition: service_healthy
     restart: "no"
 
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: neoevents_minio_dev
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${LOCAL_S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${LOCAL_S3_SECRET_ACCESS_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data_dev:/data
+    networks:
+      - neoevents_net
+    restart: unless-stopped
+
+  elasticmq:
+    image: softwaremill/elasticmq:latest
+    container_name: neoevents_elasticmq_dev
+    ports:
+      - "9324:9324"
+      - "9325:9325"
+    volumes:
+      - ./elasticmq.conf:/opt/elasticmq.conf:ro
+    networks:
+      - neoevents_net
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: neoevents_mailpit_dev
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - neoevents_net
+    restart: unless-stopped
+
 networks:
   neoevents_net:
     driver: bridge
@@ -115,5 +159,6 @@ networks:
 volumes:
   redis_data_dev:
   postgres_data_dev:
+  minio_data_dev:
   media_volume:
   insightface_models:
