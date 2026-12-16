@@ -5,7 +5,12 @@ logger = logging.getLogger(__name__)
 
 def send_registration_confirmation_email(registration):
 
-    attendee_email = registration.attendee.email
+    attendee_email = registration.attendee_email or (
+        registration.attendee.email if registration.attendee else None
+    )
+    if not attendee_email:
+        logger.warning("Skipping registration confirmation email for %s: no email address", registration.id)
+        return
     subject = f"Your Ticket for {registration.event.title}"
 
     context = {

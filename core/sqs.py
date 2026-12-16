@@ -53,7 +53,16 @@ def dispatch_task(task_name: str, payload: dict):
             photo_ids = payload.get("photo_ids")
             extract_faces_from_photos.delay(photo_ids)
             return True
-            
+
+        elif task_name == "process_biometric_image":
+            from accounts.tasks import process_biometric_image
+            process_biometric_image.delay(
+                payload.get("email"),
+                payload.get("image_url"),
+                payload.get("user_id"),
+            )
+            return True
+
         else:
             logger.error(f"Unknown Celery task: {task_name}")
             return False

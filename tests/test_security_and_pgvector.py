@@ -1,0 +1,359 @@
+import hashlib
+import hmac
+import json
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.utils import timezone
+from pgvector.django import CosineDistance
+from rest_framework.test import APIClient
+
+from accounts.models.biometrics import BiometricIdentity
+from accounts.models.user import User
+from events.models.event import Event
+from payments.models import PaymentTransaction
+from photos.models.photo import Photo, PhotoFace, UserPhoto
+from photos.tasks import extract_faces_from_photos
+from tickets.models.event_registration import EventRegistration
+from tickets.models.ticket_type import TicketType
+
+
+def _make_user(username, email, role=User.Role.ATTENDEE, password="TestPassword123!"):
+    return User.objects.create_user(
+        username=username,
+        email=email,
+        password=password,
+        role=role,
+        is_email_verified=True,
+    )
+
+
+def _make_event(owner, title="NeoEvent Security Summit", is_public_gallery_enabled=False):
+    now = timezone.now()
+    return Event.objects.create(
+        owner=owner,
+        title=title,
+        description="Security & pgvector test event",
+        venue_name="Main Hall",
+        venue_address="123 Event Way",
+        start_date=now + timedelta(days=1),
+        end_date=now + timedelta(days=2),
+        registration_deadline=now + timedelta(hours=12),
+        status=Event.Status.PUBLISHED,
+        is_public=True,
+        is_public_gallery_enabled=is_public_gallery_enabled,
+    )
+
+
+def _tiny_jpeg(name="sample.jpg"):
+    # Minimal valid JPEG bytes
+    return SimpleUploadedFile(
+        name,
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9",
+        content_type="image/jpeg",
+    )
+
+
+@pytest.mark.django_db
+class TestPgvectorAndHnswIndexes:
+    def test_postgres_pgvector_and_hnsw_indexes_present(self):
+        assert connection.vendor == "postgresql"
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
+            assert cursor.fetchone() is not None, "pgvector extension must be enabled"
+
+            cursor.execute(
+                """
+                SELECT indexname, indexdef FROM pg_indexes
+                WHERE schemaname = 'public'
+                  AND indexname IN ('biometric_encoding_hnsw_idx', 'photoface_embedding_hnsw_idx');
+                """
+            )
+            indexes = dict(cursor.fetchall())
+
+        assert "biometric_encoding_hnsw_idx" in indexes
+        assert "USING hnsw" in indexes["biometric_encoding_hnsw_idx"]
+        assert "photoface_embedding_hnsw_idx" in indexes
+        assert "USING hnsw" in indexes["photoface_embedding_hnsw_idx"]
+
+    def test_pgvector_cosine_distance_nearest_match(self):
+        owner = _make_user("vec_owner", "vec_owner@example.com", role=User.Role.OWNER)
+        u1 = _make_user("vec_u1", "vec_u1@example.com")
+        u2 = _make_user("vec_u2", "vec_u2@example.com")
+
+        vec_a = [1.0] + [0.0] * 511
+        vec_b = [0.0, 1.0] + [0.0] * 510
+
+        BiometricIdentity.objects.create(email=u1.email, user=u1, face_encoding=vec_a)
+        BiometricIdentity.objects.create(email=u2.email, user=u2, face_encoding=vec_b)
+
+        event = _make_event(owner)
+        photo = Photo.objects.create(event=event, uploader=owner, media_file=_tiny_jpeg())
+        PhotoFace.objects.create(photo=photo, face_embedding=vec_a, bounding_box=[0, 0, 10, 10], confidence=0.98)
+
+        closest = (
+            BiometricIdentity.objects.annotate(distance=CosineDistance("face_encoding", vec_a))
+            .order_by("distance")
+            .first()
+        )
+        assert closest is not None
+        assert closest.user_id == u1.id
+        assert closest.distance < 0.001
+
+
+@pytest.mark.django_db
+class TestBiometricConsentDispatch:
+    def test_zero_consented_attendees_sends_empty_list_never_none(self, settings):
+        settings.AI_INTERNAL_API_KEY = "test-internal-secret"
+        owner = _make_user("consent_owner", "consent_owner@example.com", role=User.Role.OWNER)
+        attendee = _make_user("no_consent_user", "noconsent@example.com")
+        event = _make_event(owner)
+
+        EventRegistration.objects.create(
+            event=event,
+            attendee_email=attendee.email,
+            ai_consent=False,
+        )
+        photo = Photo.objects.create(event=event, uploader=owner, media_file=_tiny_jpeg())
+
+        mock_resp = MagicMock(status_code=200, text="ok")
+        with patch("photos.tasks.requests.post", return_value=mock_resp) as mock_post:
+            extract_faces_from_photos([str(photo.id)])
+
+        mock_post.assert_called_once()
+        _, kwargs = mock_post.call_args
+        assert kwargs["json"]["consented_user_ids"] == []
+        assert kwargs["json"]["consented_user_ids"] is not None
+        assert kwargs["headers"]["X-Internal-API-Key"] == "test-internal-secret"
+
+    def test_multi_event_batch_grouped_by_event_and_filtered_to_consented_only(self):
+        owner = _make_user("batch_owner", "batch_owner@example.com", role=User.Role.OWNER)
+        consented_u = _make_user("consented_u", "consented@example.com")
+        unconsented_u = _make_user("unconsented_u", "unconsented@example.com")
+
+        ev1 = _make_event(owner, title="Event One")
+        ev2 = _make_event(owner, title="Event Two")
+
+        EventRegistration.objects.create(event=ev1, attendee_email=consented_u.email, ai_consent=True)
+        EventRegistration.objects.create(event=ev1, attendee_email=unconsented_u.email, ai_consent=False)
+
+        p1 = Photo.objects.create(event=ev1, uploader=owner, media_file=_tiny_jpeg("p1.jpg"))
+        p2 = Photo.objects.create(event=ev2, uploader=owner, media_file=_tiny_jpeg("p2.jpg"))
+
+        mock_resp = MagicMock(status_code=200, text="ok")
+        with patch("photos.tasks.requests.post", return_value=mock_resp) as mock_post:
+            extract_faces_from_photos([str(p1.id), str(p2.id)])
+
+        assert mock_post.call_count == 2
+        payloads_by_event = {
+            call.kwargs["json"]["event_id"]: call.kwargs["json"]
+            for call in mock_post.call_args_list
+        }
+        assert payloads_by_event[str(ev1.id)]["consented_user_ids"] == [str(consented_u.id)]
+        assert payloads_by_event[str(ev2.id)]["consented_user_ids"] == []
+
+
+@pytest.mark.django_db
+class TestPhotoAndEventAuthorization:
+    def test_zip_download_blocks_unmapped_photo_ids_idor(self):
+        owner = _make_user("zip_owner", "zip_owner@example.com", role=User.Role.OWNER)
+        alice = _make_user("zip_alice", "zip_alice@example.com")
+        bob = _make_user("zip_bob", "zip_bob@example.com")
+
+        event = _make_event(owner, is_public_gallery_enabled=False)
+        photo_alice = Photo.objects.create(event=event, uploader=owner, media_file=_tiny_jpeg("alice.jpg"))
+        photo_bob = Photo.objects.create(event=event, uploader=owner, media_file=_tiny_jpeg("bob.jpg"))
+
+        UserPhoto.objects.create(user=alice, photo=photo_alice, event=event, confidence_score=0.91)
+        UserPhoto.objects.create(user=bob, photo=photo_bob, event=event, confidence_score=0.92)
+
+        client = APIClient()
+        client.force_authenticate(user=alice)
+
+        # Alice tries to download Bob's private photo by passing photo_ids
+        resp_forbidden = client.get(f"/api/photos/events/{event.id}/download-personal-zip/?photo_ids={photo_bob.id}")
+        assert resp_forbidden.status_code == 404
+
+        # Alice downloads her own mapped photo
+        resp_ok = client.get(f"/api/photos/events/{event.id}/download-personal-zip/?photo_ids={photo_alice.id}")
+        assert resp_ok.status_code == 200
+        assert resp_ok["Content-Type"] == "application/zip"
+
+    def test_private_gallery_hidden_from_unmapped_attendee(self):
+        owner = _make_user("gal_owner", "gal_owner@example.com", role=User.Role.OWNER)
+        attendee = _make_user("gal_att", "gal_att@example.com")
+        event = _make_event(owner, is_public_gallery_enabled=False)
+        Photo.objects.create(event=event, uploader=owner, media_file=_tiny_jpeg())
+
+        client = APIClient()
+        client.force_authenticate(user=attendee)
+
+        resp_gal = client.get(f"/api/photos/gallery/?event_id={event.id}&category=public")
+        assert resp_gal.status_code == 200
+        assert resp_gal.data["count"] == 0
+
+        resp_list = client.get(f"/api/photos/events/{event.id}/")
+        assert resp_list.status_code == 200
+        assert resp_list.data["count"] == 0
+
+    def test_notify_attendees_blocks_other_event_owner(self):
+        owner_a = _make_user("owner_a", "owner_a@example.com", role=User.Role.OWNER)
+        owner_b = _make_user("owner_b", "owner_b@example.com", role=User.Role.OWNER)
+        event_a = _make_event(owner_a, title="Owner A Event")
+
+        client = APIClient()
+        client.force_authenticate(user=owner_b)
+
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            resp = client.post(f"/api/photos/events/{event_a.id}/notify-attendees/")
+        assert resp.status_code == 403
+        mock_dispatch.assert_not_called()
+
+        client.force_authenticate(user=owner_a)
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            resp_ok = client.post(f"/api/photos/events/{event_a.id}/notify-attendees/")
+        assert resp_ok.status_code == 200
+        mock_dispatch.assert_called_once()
+
+
+@pytest.mark.django_db
+class TestPaymentIntegrityAndWebhook:
+    def test_initialize_payment_honors_discounted_final_amount(self):
+        owner = _make_user("pay_owner", "pay_owner@example.com", role=User.Role.OWNER)
+        event = _make_event(owner)
+        ticket = TicketType.objects.create(event=event, name="VIP", price=Decimal("10000.00"), quantity=50)
+        reg = EventRegistration.objects.create(
+            event=event,
+            ticket_type=ticket,
+            attendee_email="buyer@example.com",
+            status=EventRegistration.Status.PENDING,
+            final_amount_paid=Decimal("5000.00"),
+        )
+
+        mock_provider = MagicMock()
+        mock_provider.initialize_payment.return_value = {
+            "authorization_url": "https://paystack.test/auth",
+            "reference": "ref",
+        }
+
+        client = APIClient()
+        with patch("payments.views.get_payment_provider", return_value=mock_provider):
+            resp = client.post("/api/payments/initialize/", {"registration_id": str(reg.id)}, format="json")
+
+        assert resp.status_code == 200
+        tx = PaymentTransaction.objects.get(registration=reg)
+        assert tx.amount == Decimal("5000.00")
+        assert mock_provider.initialize_payment.call_args.kwargs["amount"] == Decimal("5000.00")
+
+    def test_verify_payment_rejects_underpaid_amount_and_confirms_exact(self):
+        owner = _make_user("ver_owner", "ver_owner@example.com", role=User.Role.OWNER)
+        event = _make_event(owner)
+        ticket = TicketType.objects.create(event=event, name="Regular", price=Decimal("7500.00"), quantity=50)
+        reg = EventRegistration.objects.create(
+            event=event,
+            ticket_type=ticket,
+            attendee_email="ver@example.com",
+            status=EventRegistration.Status.PENDING,
+        )
+        tx = PaymentTransaction.objects.create(registration=reg, amount=Decimal("7500.00"), reference="ref-underpaid")
+
+        client = APIClient()
+        mock_provider = MagicMock()
+        mock_provider.verify_payment.return_value = {"status": "success", "amount": 100.0, "currency": "NGN"}
+
+        with patch("payments.views.get_payment_provider", return_value=mock_provider):
+            resp = client.post("/api/payments/verify/", {"reference": tx.reference}, format="json")
+
+        assert resp.status_code == 400
+        reg.refresh_from_db()
+        assert reg.status == EventRegistration.Status.PENDING
+
+        # Now verify with matching amount
+        tx2 = PaymentTransaction.objects.create(registration=reg, amount=Decimal("7500.00"), reference="ref-exact")
+        mock_provider.verify_payment.return_value = {"status": "success", "amount": 7500.0, "currency": "NGN"}
+
+        with patch("payments.views.get_payment_provider", return_value=mock_provider):
+            resp_ok = client.post("/api/payments/verify/", {"reference": tx2.reference}, format="json")
+
+        assert resp_ok.status_code == 200
+        reg.refresh_from_db()
+        assert reg.status == EventRegistration.Status.CONFIRMED
+
+    def test_paystack_webhook_validates_hmac_and_confirms_registration(self, settings):
+        settings.PAYSTACK_SECRET_KEY = "sk_test_webhook_secret"
+        owner = _make_user("wh_owner", "wh_owner@example.com", role=User.Role.OWNER)
+        event = _make_event(owner)
+        ticket = TicketType.objects.create(event=event, name="Standard", price=Decimal("4000.00"), quantity=20)
+        reg = EventRegistration.objects.create(
+            event=event,
+            ticket_type=ticket,
+            attendee_email="wh@example.com",
+            status=EventRegistration.Status.PENDING,
+        )
+        tx = PaymentTransaction.objects.create(registration=reg, amount=Decimal("4000.00"), reference="ref-webhook-1")
+
+        body = json.dumps(
+            {"event": "charge.success", "data": {"reference": tx.reference, "amount": 400000}}
+        ).encode("utf-8")
+
+        client = APIClient()
+
+        # Invalid signature -> 401
+        resp_bad = client.post(
+            "/api/payments/webhook/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="bad_sig",
+        )
+        assert resp_bad.status_code == 401
+
+        # Valid HMAC-SHA512 signature -> 200 and registration confirmed
+        valid_sig = hmac.new(settings.PAYSTACK_SECRET_KEY.encode("utf-8"), body, hashlib.sha512).hexdigest()
+        resp_ok = client.post(
+            "/api/payments/webhook/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=valid_sig,
+        )
+        assert resp_ok.status_code == 200
+        reg.refresh_from_db()
+        tx.refresh_from_db()
+        assert reg.status == EventRegistration.Status.CONFIRMED
+        assert tx.status == PaymentTransaction.Status.SUCCESS
+
+
+@pytest.mark.django_db
+class TestNeoAdminAndHealthEndpoints:
+    def test_neo_admin_stats_returns_real_revenue_not_dummy(self):
+        admin_user = _make_user("super_admin", "super@example.com", role=User.Role.ADMIN)
+        owner = _make_user("rev_owner", "rev_owner@example.com", role=User.Role.OWNER)
+        event = _make_event(owner)
+        ticket = TicketType.objects.create(event=event, name="Pass", price=Decimal("7500.00"), quantity=10)
+        reg = EventRegistration.objects.create(event=event, ticket_type=ticket, attendee_email="a@example.com")
+        PaymentTransaction.objects.create(
+            registration=reg,
+            amount=Decimal("7500.00"),
+            reference="ref-rev-1",
+            status=PaymentTransaction.Status.SUCCESS,
+        )
+        PaymentTransaction.objects.create(
+            registration=reg,
+            amount=Decimal("9999.00"),
+            reference="ref-rev-failed",
+            status=PaymentTransaction.Status.FAILED,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=admin_user)
+        resp = client.get("/api/neo-admin/stats/")
+        assert resp.status_code == 200
+        assert resp.data["revenue"]["total"] == 7500.0
+
+    def test_healthz_and_readyz_return_200(self):
+        client = APIClient()
+        assert client.get("/healthz/").status_code == 200
+        assert client.get("/readyz/").status_code == 200

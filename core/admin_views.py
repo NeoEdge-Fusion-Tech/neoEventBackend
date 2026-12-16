@@ -81,11 +81,18 @@ class NeoAdminStatsView(APIView):
         }
 
         if not request.user.is_ops_admin:
-            # Dummy revenue stats just to fulfill the "see all except revenue" requirement.
-            # In a real app, you'd aggregate transaction amounts.
+            from django.db.models import Sum
+            from payments.models import PaymentTransaction
+
+            revenue_total = (
+                PaymentTransaction.objects.filter(status=PaymentTransaction.Status.SUCCESS)
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            )
             data["revenue"] = {
-                "total": 1250000,
-                "currency": "NGN"
+                "total": float(revenue_total),
+                "currency": "NGN",
             }
 
         return Response(data)
@@ -251,7 +258,17 @@ class NeoAdminEventDetailView(APIView):
             for p in photographer_qs
         ]
 
-        serializer = PhotoSerializer(qs, many=True, context={"request": request})
+        total_photos = qs.count()
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = min(100, max(1, int(request.query_params.get("page_size", 50))))
+        except (TypeError, ValueError):
+            page_size = 50
+        start = (page - 1) * page_size
+        serializer = PhotoSerializer(qs[start:start + page_size], many=True, context={"request": request})
 
         return Response({
             "event": {
@@ -276,12 +293,16 @@ class NeoAdminEventDetailView(APIView):
                 "PENDING": ai_map.get("PENDING", 0),
                 "FACES_DETECTED": ai_map.get("FACES_DETECTED", 0),
                 "MAPPED_TO_USERS": ai_map.get("MAPPED_TO_USERS", 0),
+                "NO_FACES": ai_map.get("NO_FACES", 0),
                 "FAILED": ai_map.get("FAILED", 0),
             },
             "ai_analytics": ai_analytics,
             "photographers": photographers,
             "photos": serializer.data,
-            "total_photos": qs.count(),
+            "total_photos": total_photos,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total_photos + page_size - 1) // page_size if total_photos else 1,
         })
 
 
@@ -454,23 +475,33 @@ class NeoAdminUserDetailView(APIView):
         if "is_active" in data: user.is_active = data["is_active"]
         user.save()
         
-        # Update Vendor Info
+        # Update Vendor Info (explicit allowlists to prevent mass-assignment)
+        ALLOWED_VP_FIELDS = {
+            "subtype", "bio", "service_title", "service_areas",
+            "cac_number", "is_cac_verified", "years_of_experience",
+            "is_available_for_hire", "base_rate", "rate_unit",
+        }
+        ALLOWED_VB_FIELDS = {
+            "business_name", "is_registered", "registration_number",
+            "country_of_registration", "address", "city",
+            "state_or_county", "country", "email", "phone_number",
+        }
         if user.role == "VENDOR":
             vp_data = data.get("vendor_profile", {})
-            if vp_data:
+            if isinstance(vp_data, dict) and vp_data:
                 from accounts.models.profiles import VendorProfile
                 vp, _ = VendorProfile.objects.get_or_create(user=user)
                 for k, v in vp_data.items():
-                    if hasattr(vp, k):
+                    if k in ALLOWED_VP_FIELDS and hasattr(vp, k):
                         setattr(vp, k, v)
                 vp.save()
-                
+
             vb_data = data.get("vendor_business", {})
-            if vb_data:
+            if isinstance(vb_data, dict) and vb_data:
                 from vendors.models import VendorBusiness
                 vb, _ = VendorBusiness.objects.get_or_create(user=user)
                 for k, v in vb_data.items():
-                    if hasattr(vb, k):
+                    if k in ALLOWED_VB_FIELDS and hasattr(vb, k):
                         setattr(vb, k, v)
                 vb.save()
                 

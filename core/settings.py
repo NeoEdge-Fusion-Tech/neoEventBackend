@@ -45,6 +45,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.postgres',
     
     # Third party
     'corsheaders',
@@ -65,8 +66,6 @@ INSTALLED_APPS = [
     'payments',
     'notifications',
 ]
-
-AUTH_USER_MODEL = 'accounts.User'   # or wherever your User model lives
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
@@ -116,7 +115,7 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
 # REST Framework
 REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ],
     # 'DEFAULT_AUTHENTICATION_CLASSES': [
     #     'rest_framework.authentication.SessionAuthentication',
@@ -205,8 +204,9 @@ CELERY_TIMEZONE = 'UTC'
 
 import sys
 TESTING = 'test' in sys.argv or any('pytest' in arg for arg in sys.argv)
+USE_SQLITE_TESTS = config('USE_SQLITE_TESTS', default=False, cast=bool)
 
-if TESTING:
+if TESTING and USE_SQLITE_TESTS:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
@@ -216,11 +216,11 @@ if TESTING:
 else:
     DATABASES = {
         'default': {
-            # Postgresql local
+            # Postgresql + pgvector (used for runtime and full-fidelity tests)
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': config('DB_NAME', default='neoE_db'),
             'USER': config('DB_USER', default='postgres'),
-            'PASSWORD': config('DB_PASSWORD', default='iyanupy0007'),
+            'PASSWORD': config('DB_PASSWORD', default=''),
             'HOST': config('DB_HOST', default='localhost'),
             'PORT': config('DB_PORT', default='5432'),
         }
@@ -378,6 +378,9 @@ else:
 # Duplicate USE_CLOUDINARY definition removed
 USE_SQS = config("USE_SQS", default=False, cast=bool)
 AWS_SQS_QUEUE_URL = config("AWS_SQS_QUEUE_URL", default="")
+
+# ── Internal AI Microservice Auth ─────────────────────
+AI_INTERNAL_API_KEY = config("AI_INTERNAL_API_KEY", default="")
 
 # ── Frontend Integration ───────────────────────────────
 FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173")

@@ -2,7 +2,7 @@ import uuid
 from django.db import models
 from django.conf import settings
 from core.models import UUIDPkField
-from pgvector.django import VectorField
+from pgvector.django import HnswIndex, VectorField
 
 def event_gallery_upload_path(instance, filename):
     event_str = str(instance.event.id)[:6]
@@ -14,6 +14,7 @@ class Photo(UUIDPkField):
         PENDING = 'PENDING', 'Pending AI Detection'
         FACES_DETECTED = 'FACES_DETECTED', 'Faces Detected'
         MAPPED_TO_USERS = 'MAPPED_TO_USERS', 'Mapped to Users'
+        NO_FACES = 'NO_FACES', 'No Faces Detected'
         FAILED = 'FAILED', 'Processing Failed'
 
     event = models.ForeignKey(
@@ -44,8 +45,6 @@ class Photo(UUIDPkField):
     class Meta:
         ordering = ["-created_at"]
         indexes = [
-            models.Index(fields=["event"]),
-            models.Index(fields=["uploader"]),
             models.Index(fields=["ai_status"]),
             models.Index(fields=["created_at"]),
         ]
@@ -64,7 +63,13 @@ class PhotoFace(UUIDPkField):
 
     class Meta:
         indexes = [
-            models.Index(fields=["photo"])
+            HnswIndex(
+                name="photoface_embedding_hnsw_idx",
+                fields=["face_embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
         ]
 
 

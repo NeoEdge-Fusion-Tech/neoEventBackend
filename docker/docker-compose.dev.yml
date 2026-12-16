@@ -11,7 +11,7 @@ services:
     container_name: neoevents_db_dev
     environment:
       POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-iyanupy0007}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env.dev}
       POSTGRES_DB: ${DB_NAME:-neoE_db}
     ports:
       - "${HOST_DB_PORT:-5434}:5432"
@@ -62,7 +62,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: unless-stopped
+    restart: "no"
 
   celery:
     build:
@@ -70,7 +70,7 @@ services:
       dockerfile: docker/Dockerfile.django
     container_name: neoevents_celery_dev
     entrypoint: []
-    command: celery -A core worker --loglevel=info
+    command: celery -A core worker --loglevel=info --concurrency=2
     env_file:
       - ../.env.dev
     volumes:
@@ -85,7 +85,7 @@ services:
         condition: service_healthy
       django:
         condition: service_started
-    restart: unless-stopped
+    restart: "no"
 
   fastapi:
     build:
@@ -106,7 +106,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    restart: unless-stopped
+    restart: "no"
 
 networks:
   neoevents_net:

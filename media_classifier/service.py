@@ -1,20 +1,74 @@
+import ipaddress
+import logging
 import os
-import uuid
-import cv2
+import socket
+import threading
+import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+import cv2
 import numpy as np
-from datetime import datetime
-from sqlalchemy import select, update, cast, String, text
 from insightface.app import FaceAnalysis
+from sqlalchemy import delete, select, text, update
 
 from .models import PhotoModel, PhotoFaceModel, BiometricIdentityModel, UserPhotoModel
 
-# We assume this script runs inside media_classifier, so media folder is at ../media/
-MEDIA_ROOT = os.getenv("MEDIA_ROOT", os.path.join(os.path.dirname(os.path.dirname(__file__)), "media"))
+logger = logging.getLogger(__name__)
 
-# Initialize InsightFace (RetinaFace + ArcFace)
-face_app = FaceAnalysis(name="buffalo_s")
-face_app.prepare(ctx_id=0, det_size=(640, 640))
+# We assume this script runs inside media_classifier, so media folder is at ../media/
+MEDIA_ROOT = os.path.realpath(
+    os.getenv("MEDIA_ROOT", os.path.join(os.path.dirname(os.path.dirname(__file__)), "media"))
+)
+ALLOWED_MEDIA_HOSTS = {
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_MEDIA_HOSTS", "").split(",")
+    if h.strip()
+}
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(25 * 1024 * 1024)))  # 25 MB cap
+
+_face_app = None
+_face_app_lock = threading.Lock()
+
+
+def get_face_app() -> FaceAnalysis:
+    """Lazy-initialize InsightFace once (thread-safe) with safe CPU fallback."""
+    global _face_app
+    if _face_app is None:
+        with _face_app_lock:
+            if _face_app is None:
+                app = FaceAnalysis(name="buffalo_s")
+                ctx_id = int(os.getenv("INSIGHTFACE_CTX_ID", "0"))
+                try:
+                    app.prepare(ctx_id=ctx_id, det_size=(640, 640))
+                except Exception:
+                    logger.warning("InsightFace prepare failed with ctx_id=%s; falling back to CPU (-1)", ctx_id)
+                    app.prepare(ctx_id=-1, det_size=(640, 640))
+                _face_app = app
+    return _face_app
+
+
+def _validate_remote_url(image_url: str) -> None:
+    """Prevent SSRF by allowing only public http/https URLs (and optional host allowlist)."""
+    parsed = urllib.parse.urlparse(image_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Unsupported URL scheme or missing host: {image_url}")
+
+    hostname = parsed.hostname.lower()
+    if ALLOWED_MEDIA_HOSTS and hostname not in ALLOWED_MEDIA_HOSTS:
+        raise ValueError(f"Host '{hostname}' is not in ALLOWED_MEDIA_HOSTS")
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve host '{hostname}': {exc}") from exc
+
+    for _, _, _, _, sockaddr in addr_infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(f"Blocked non-public IP address ({ip}) for URL: {image_url}")
+
 
 def read_image_from_disk(file_path: str):
     if not os.path.exists(file_path):
@@ -24,18 +78,23 @@ def read_image_from_disk(file_path: str):
         raise ValueError(f"Could not decode image at {file_path}")
     return img
 
+
 def read_image_from_url(image_url: str):
+    _validate_remote_url(image_url)
     try:
-        # User-Agent is sometimes needed to avoid 403 Forbidden
-        req = urllib.request.Request(image_url, headers={'User-Agent': 'Mozilla/5.0'})
-        response = urllib.request.urlopen(req, timeout=15)
-        arr = np.asarray(bytearray(response.read()), dtype=np.uint8)
+        req = urllib.request.Request(image_url, headers={"User-Agent": "NeoEvent-AI/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            raw_bytes = response.read(MAX_IMAGE_BYTES + 1)
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise ValueError(f"Image exceeds max allowed size ({MAX_IMAGE_BYTES} bytes)")
+        arr = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"Could not decode image at {image_url}")
         return img
     except Exception as e:
-        raise ValueError(f"Failed to fetch or decode image from {image_url}: {e}")
+        raise ValueError(f"Failed to fetch or decode image from {image_url}: {e}") from e
+
 
 def _is_remote_url(url: str) -> bool:
     if not (url.startswith("http://") or url.startswith("https://")):
@@ -57,7 +116,23 @@ def _resolve_local_media_path(url: str) -> str:
     elif clean_url.startswith("media/"):
         clean_url = clean_url.replace("media/", "", 1)
     clean_url = clean_url.lstrip("/")
-    return os.path.join(MEDIA_ROOT, clean_url)
+
+    candidate = os.path.realpath(os.path.join(MEDIA_ROOT, clean_url))
+    if os.path.commonpath([MEDIA_ROOT, candidate]) != MEDIA_ROOT:
+        raise ValueError(f"Blocked path traversal attempt: {url}")
+    return candidate
+
+
+def _parse_uuids(raw_ids: list | None) -> list[uuid.UUID]:
+    if not raw_ids:
+        return []
+    parsed: list[uuid.UUID] = []
+    for raw in raw_ids:
+        try:
+            parsed.append(uuid.UUID(str(raw)))
+        except (ValueError, TypeError):
+            logger.warning("Skipping invalid consented user UUID: %s", raw)
+    return parsed
 
 
 def process_reference_image(email: str, image_url: str, db, user_id: str = None):
@@ -65,24 +140,19 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
     Extracts 512D embedding from a user's reference selfie and updates BiometricIdentity.
     """
     try:
-        print(f"DEBUG: image_url passed in = {image_url}")
-        print(f"DEBUG: __file__ inside service.py = {__file__}")
-        print(f"DEBUG: MEDIA_ROOT = {MEDIA_ROOT}")
-        
         if _is_remote_url(image_url):
             img = read_image_from_url(image_url)
         else:
             media_path = _resolve_local_media_path(image_url)
             img = read_image_from_disk(media_path)
-            
-        faces = face_app.get(img)
-        
+
+        faces = get_face_app().get(img)
         if len(faces) == 0:
-            print(f"No face detected in reference image for {email}")
+            logger.info("No face detected in reference image for %s", email)
             return
-            
+
         embedding = faces[0].embedding
-        
+
         if not user_id:
             row = db.execute(
                 text("SELECT id FROM accounts_user WHERE email = :email LIMIT 1"),
@@ -91,14 +161,16 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
             if row:
                 user_id = str(row[0])
 
+        user_uuid = uuid.UUID(str(user_id)) if user_id else None
+
         existing_identity = db.execute(
             select(BiometricIdentityModel).where(BiometricIdentityModel.email == email)
         ).scalar_one_or_none()
 
         if existing_identity:
             values_to_update = {"face_encoding": embedding}
-            if user_id:
-                values_to_update["user_id"] = user_id
+            if user_uuid:
+                values_to_update["user_id"] = user_uuid
             db.execute(
                 update(BiometricIdentityModel)
                 .where(BiometricIdentityModel.email == email)
@@ -108,107 +180,114 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
             db.add(
                 BiometricIdentityModel(
                     email=email,
-                    user_id=user_id,
+                    user_id=user_uuid,
                     face_encoding=embedding,
                 )
             )
         db.commit()
-        print(f"Successfully updated biometric encoding for {email}")
-        
+        logger.info("Successfully updated biometric encoding for %s", email)
+
     except Exception as e:
-        print(f"Error processing reference image for {email}: {e}")
+        logger.exception("Error processing reference image for %s: %s", email, e)
         db.rollback()
 
 
 def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, consented_user_ids: list = None):
     """
-    Processes a single event photo and maps detected faces to attendees.
+    Processes a single event photo and maps detected faces strictly to consented attendees.
     """
     try:
-        db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FACES_DETECTED'))
-        db.commit()
-        
+        photo_uuid = uuid.UUID(str(photo_id))
+        event_uuid = uuid.UUID(str(event_id))
+
         if _is_remote_url(media_url):
             img = read_image_from_url(media_url)
         else:
             media_path = _resolve_local_media_path(media_url)
             img = read_image_from_disk(media_path)
-            
-        faces = face_app.get(img)
-        
-        mapped_any = False
-        
+
+        faces = get_face_app().get(img)
         if len(faces) == 0:
-            db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FAILED'))
+            db.execute(update(PhotoModel).where(PhotoModel.id == photo_uuid).values(ai_status="NO_FACES"))
             db.commit()
             return
-            
+
+        # Idempotent re-processing: clear prior extracted faces for this photo before inserting
+        db.execute(delete(PhotoFaceModel).where(PhotoFaceModel.photo_id == photo_uuid))
+
+        consented_uuids = _parse_uuids(consented_user_ids)
+        threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.4"))
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        mapped_any = False
+
         for face in faces:
             bbox = face.bbox.astype(int).tolist()
             embedding = face.embedding
-            
-            new_face = PhotoFaceModel(
-                id=uuid.uuid4(),
-                photo_id=photo_id,
-                face_embedding=embedding,
-                bounding_box=bbox,
-                confidence=0.99,
-                created_at=datetime.utcnow(),
-                updated_at=datetime.utcnow()
+            det_score = round(float(getattr(face, "det_score", 0.0)), 4)
+
+            db.add(
+                PhotoFaceModel(
+                    id=uuid.uuid4(),
+                    photo_id=photo_uuid,
+                    face_embedding=embedding,
+                    bounding_box=bbox,
+                    confidence=det_score,
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                )
             )
-            db.add(new_face)
-            db.commit()
-            
-            threshold = 0.4
-            
-            query = select(BiometricIdentityModel).where(BiometricIdentityModel.user_id.isnot(None)).where(BiometricIdentityModel.face_encoding.isnot(None))
-            
-            if consented_user_ids:
-                query = query.where(cast(BiometricIdentityModel.user_id, String).in_(consented_user_ids))
-                
-            closest_match = db.execute(
-                query
-                .where(BiometricIdentityModel.face_encoding.cosine_distance(embedding) < threshold)
-                .order_by(BiometricIdentityModel.face_encoding.cosine_distance(embedding))
+
+            # Privacy gate: NEVER match against the global user table when 0 attendees consented
+            if not consented_uuids:
+                continue
+
+            distance_expr = BiometricIdentityModel.face_encoding.cosine_distance(embedding)
+            closest_row = db.execute(
+                select(BiometricIdentityModel.user_id, distance_expr.label("distance"))
+                .where(BiometricIdentityModel.user_id.isnot(None))
+                .where(BiometricIdentityModel.face_encoding.isnot(None))
+                .where(BiometricIdentityModel.user_id.in_(consented_uuids))
+                .where(distance_expr < threshold)
+                .order_by(distance_expr)
                 .limit(1)
-            ).scalar_one_or_none()
-            
-            if closest_match:
+            ).first()
+
+            if closest_row:
+                matched_user_id, distance = closest_row
+                similarity_score = round(max(0.0, min(1.0, 1.0 - float(distance))), 4)
+
                 existing_user_photo = db.execute(
                     select(UserPhotoModel)
-                    .where(UserPhotoModel.user_id == closest_match.user_id)
-                    .where(UserPhotoModel.photo_id == photo_id)
+                    .where(UserPhotoModel.user_id == matched_user_id)
+                    .where(UserPhotoModel.photo_id == photo_uuid)
                 ).scalar_one_or_none()
-                
+
                 if not existing_user_photo:
-                    new_user_photo = UserPhotoModel(
-                        id=uuid.uuid4(),
-                        user_id=closest_match.user_id,
-                        photo_id=photo_id,
-                        event_id=event_id,
-                        confidence_score=0.95,
-                        source='AI',
-                        created_at=datetime.utcnow(),
-                        updated_at=datetime.utcnow()
+                    db.add(
+                        UserPhotoModel(
+                            id=uuid.uuid4(),
+                            user_id=matched_user_id,
+                            photo_id=photo_uuid,
+                            event_id=event_uuid,
+                            confidence_score=similarity_score,
+                            source="AI",
+                            created_at=now_utc,
+                            updated_at=now_utc,
+                        )
                     )
-                    db.add(new_user_photo)
-                    db.commit()
                 mapped_any = True
-                
-        if mapped_any:
-            db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='MAPPED_TO_USERS'))
-        elif len(faces) > 0:
-            db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FACES_DETECTED'))
-        else:
-            db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FAILED')) # or keep PENDING, but FAILED since no faces found
-            
+
+        new_status = "MAPPED_TO_USERS" if mapped_any else "FACES_DETECTED"
+        db.execute(update(PhotoModel).where(PhotoModel.id == photo_uuid).values(ai_status=new_status))
         db.commit()
-        
+
     except Exception as e:
-        print(f"Failed to process photo {photo_id}: {e}")
+        logger.exception("Failed to process photo %s: %s", photo_id, e)
         db.rollback()
         try:
-            db.execute(update(PhotoModel).where(PhotoModel.id == photo_id).values(ai_status='FAILED'))
+            db.execute(
+                update(PhotoModel).where(PhotoModel.id == uuid.UUID(str(photo_id))).values(ai_status="FAILED")
+            )
             db.commit()
-        except:
-            pass
+        except Exception:
+            db.rollback()

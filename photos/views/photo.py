@@ -108,8 +108,17 @@ class RetrySinglePhotoView(APIView):
         if photo.ai_status not in [Photo.AIProcessingStatus.PENDING, Photo.AIProcessingStatus.FAILED]:
             return Response({"error": f"Cannot retry photo with status: {photo.ai_status}"}, status=400)
             
-        extract_faces_from_photos.delay([str(photo.id)])
+        from core.sqs import dispatch_task
+        dispatch_task("extract_faces_from_photos", {"photo_ids": [str(photo.id)]})
         return Response({"message": "Retry triggered successfully for this photo."})
+
+
+def _can_view_all_event_photos(user, event) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if event.owner_id == user.id or getattr(user, "role", None) == "ADMIN":
+        return True
+    return event.vendors.filter(vendor=user).exists()
 
 
 @extend_schema(
@@ -123,9 +132,15 @@ class PhotoListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        event = generics.get_object_or_404(Event, id=self.kwargs["event_id"])
+        if not event.is_public_gallery_enabled and not _can_view_all_event_photos(self.request.user, event):
+            return Photo.objects.filter(
+                event=event,
+                mapped_users__user=self.request.user,
+            ).select_related("uploader", "event").distinct()
 
         return Photo.objects.filter(
-            event_id=self.kwargs["event_id"]
+            event=event
         ).select_related(
             "uploader",
             "event",
@@ -144,14 +159,21 @@ class EventGalleryView(generics.ListAPIView):
     def get_queryset(self):
         event_id = self.request.query_params.get("event_id")
         category = self.request.query_params.get("category", "public")
-        
+
         if not event_id:
             return Photo.objects.none()
 
+        event = Event.objects.filter(id=event_id).first()
+        if not event:
+            return Photo.objects.none()
+
         if category == "personal":
-            return Photo.objects.filter(event_id=event_id, mapped_users__user=self.request.user)
-        else:
-            return Photo.objects.filter(event_id=event_id)
+            return Photo.objects.filter(event_id=event_id, mapped_users__user=self.request.user).distinct()
+
+        if not event.is_public_gallery_enabled and not _can_view_all_event_photos(self.request.user, event):
+            return Photo.objects.none()
+
+        return Photo.objects.filter(event_id=event_id, is_public=True)
 import io
 import zipfile
 from django.http import HttpResponse
@@ -215,45 +237,75 @@ class EventOwnerGalleryView(APIView):
             for p in photographer_qs
         ]
 
-        serializer = PhotoSerializer(qs, many=True, context={"request": request})
+        total_count = qs.count()
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = min(100, max(1, int(request.query_params.get("page_size", 50))))
+        except (TypeError, ValueError):
+            page_size = 50
+        start = (page - 1) * page_size
+        page_qs = qs[start:start + page_size]
+
+        serializer = PhotoSerializer(page_qs, many=True, context={"request": request})
 
         return Response({
             "photographers": photographers,
             "photos": serializer.data,
-            "total": qs.count(),
+            "total": total_count,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total_count + page_size - 1) // page_size if total_count else 1,
         })
 
 
 @extend_schema(
     tags=["Photos"],
     summary="Download personal gallery as ZIP",
-    description="Dynamically generates a ZIP file of all photos mapped to the authenticated user for the event."
+    description="Dynamically generates a ZIP file of photos authorized for the authenticated user."
 )
 class PersonalGalleryZipView(APIView):
     permission_classes = [IsAuthenticated]
-    
+
     def get(self, request, event_id):
+        import tempfile
         import urllib.request
+        from django.http import FileResponse
+
+        event = generics.get_object_or_404(Event, id=event_id)
+        can_access_all = _can_view_all_event_photos(request.user, event)
+
+        if can_access_all:
+            authorized_qs = Photo.objects.filter(event=event)
+        elif event.is_public_gallery_enabled:
+            authorized_qs = Photo.objects.filter(event=event).filter(
+                models.Q(mapped_users__user=request.user) | models.Q(is_public=True)
+            ).distinct()
+        else:
+            authorized_qs = Photo.objects.filter(event=event, mapped_users__user=request.user).distinct()
+
         photo_ids_param = request.query_params.get("photo_ids")
         if photo_ids_param:
             photo_ids = [pid.strip() for pid in photo_ids_param.split(",") if pid.strip()]
-            mapped_photos = Photo.objects.filter(event_id=event_id, id__in=photo_ids)
+            mapped_photos = authorized_qs.filter(id__in=photo_ids)
         else:
-            mapped_photos = Photo.objects.filter(event_id=event_id, mapped_users__user=request.user)
-            
+            mapped_photos = Photo.objects.filter(event=event, mapped_users__user=request.user).distinct()
+
         if not mapped_photos.exists():
-            return Response({"detail": "No personal photos found."}, status=404)
-            
-        # 2. Create in-memory zip
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-            for photo in mapped_photos:
+            return Response({"detail": "No authorized photos found."}, status=404)
+
+        # Spool ZIP to disk above 10 MB to prevent OOM on WSGI workers
+        spooled_zip = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")
+        with zipfile.ZipFile(spooled_zip, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            for photo in mapped_photos.iterator(chunk_size=20):
                 file_field = photo.raw_media_file if photo.raw_media_file else photo.media_file
                 if not file_field:
                     continue
                 raw_name = str(file_field.name)
                 file_name = raw_name.split('/')[-1].split('?')[0] or f"photo_{photo.id}.jpg"
-                
+
                 try:
                     if raw_name.startswith(("http://", "https://")):
                         with urllib.request.urlopen(raw_name, timeout=15) as resp:
@@ -273,11 +325,14 @@ class PersonalGalleryZipView(APIView):
                     zip_file.writestr(file_name, file_bytes)
                 except Exception as e:
                     logger.warning(f"Failed to zip {file_name}: {e}")
-                    
-        # 3. Return as response
-        response = HttpResponse(zip_buffer.getvalue(), content_type="application/zip")
-        response["Content-Disposition"] = f'attachment; filename="neoevents_gallery_{event_id}.zip"'
-        return response
+
+        spooled_zip.seek(0)
+        return FileResponse(
+            spooled_zip,
+            as_attachment=True,
+            filename=f"neoevents_gallery_{event_id}.zip",
+            content_type="application/zip",
+        )
 
 
 @extend_schema(
@@ -327,6 +382,7 @@ class NotifyAttendeesView(APIView):
         from django.utils import timezone
         
         event = get_object_or_404(Event, id=event_id)
+        self.check_object_permissions(request, event)
         from core.sqs import dispatch_task
         dispatch_task("notify_users_of_mapped_gallery", {"event_id": str(event.id)})
         

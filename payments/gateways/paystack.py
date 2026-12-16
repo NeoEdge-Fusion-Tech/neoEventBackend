@@ -30,7 +30,7 @@ class PaystackProvider(PaymentProvider):
         if "callback_url" in kwargs:
             payload["callback_url"] = kwargs["callback_url"]
             
-        response = requests.post(url, json=payload, headers=self._headers())
+        response = requests.post(url, json=payload, headers=self._headers(), timeout=15)
         response.raise_for_status()
         
         data = response.json()["data"]
@@ -43,7 +43,7 @@ class PaystackProvider(PaymentProvider):
     def verify_payment(self, reference: str) -> dict:
         url = f"{self.base_url}/transaction/verify/{reference}"
         
-        response = requests.get(url, headers=self._headers())
+        response = requests.get(url, headers=self._headers(), timeout=15)
         response.raise_for_status()
         
         data = response.json()["data"]
