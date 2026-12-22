@@ -60,15 +60,17 @@ def process_watermark_for_media(invited_media_id):
         media.is_processed = True
         media.save()
         
-        # Create Photo instance in Gallery
-        # This will automatically trigger the AI pipeline via photos.signals
+        # Create Photo instance in Gallery and dispatch AI face extraction
         from photos.models import Photo
-        Photo.objects.create(
+        from core.sqs import dispatch_task
+
+        photo = Photo.objects.create(
             event=media.event_vendor.event,
             uploader=media.event_vendor.vendor,
             media_file=media.watermarked_image,
             raw_media_file=media.raw_image
         )
+        dispatch_task("extract_faces_from_photos", {"photo_ids": [str(photo.id)]})
         
     except Exception as e:
         print(f"Failed to process watermark: {e}")

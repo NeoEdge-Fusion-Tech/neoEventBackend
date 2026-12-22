@@ -8,6 +8,7 @@ from .database import Base
 class PhotoModel(Base):
     __tablename__ = 'photos_photo'
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = Column(UUID(as_uuid=True))
     ai_status = Column(String(20))
     media_file = Column(String(255))
 
@@ -25,8 +26,11 @@ class BiometricIdentityModel(Base):
     __tablename__ = 'accounts_biometricidentity'
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     email = Column(String(254), unique=True)
-    user_id = Column(UUID(as_uuid=True)) 
+    user_id = Column(UUID(as_uuid=True))
     face_encoding = Column(Vector(512))
+    status = Column(String(20), default="PROCESSING")
+    status_message = Column(String(255), default="")
+    last_updated = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class UserPhotoModel(Base):
     __tablename__ = 'photos_userphoto'

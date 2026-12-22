@@ -168,9 +168,12 @@ class AttendeeRegistrationSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         profile = AttendeeProfile.objects.create(**validated_data)
         if profile.reference_image:
-            from ..tasks import process_biometric_image
-            # No user ID yet, so we just pass the email and image
-            process_biometric_image.delay(profile.email, profile.reference_image.url, None)
+            from core.sqs import dispatch_task
+            # No user ID yet, so we pass the email and image via the unified task dispatcher
+            dispatch_task(
+                "process_biometric_image",
+                {"email": profile.email, "image_url": profile.reference_image.url, "user_id": None},
+            )
         return profile
         
                  
@@ -207,6 +210,10 @@ class AttendeeRegisterSerializer(BaseRegisterSerializer):
                     phone_number=phone_number,
                 )
                 
+            # Link any orphaned BiometricIdentity created during guest registration to this user
+            from ..models.biometrics import BiometricIdentity
+            BiometricIdentity.objects.filter(email=user.email, user__isnull=True).update(user=user)
+
             # Send the welcome email since they EXPRESSLY signed up for a platform account!
             from ..services.emails import send_welcome_email
             send_welcome_email(attendee)

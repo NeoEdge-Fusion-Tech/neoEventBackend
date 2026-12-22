@@ -12,6 +12,7 @@ from django.utils import timezone
 from pgvector.django import CosineDistance
 from rest_framework.test import APIClient
 
+from accounts.models.attendee import AttendeeProfile
 from accounts.models.biometrics import BiometricIdentity
 from accounts.models.user import User
 from events.models.event import Event
@@ -357,3 +358,262 @@ class TestNeoAdminAndHealthEndpoints:
         client = APIClient()
         assert client.get("/healthz/").status_code == 200
         assert client.get("/readyz/").status_code == 200
+
+
+@pytest.mark.django_db
+class TestPrivateEventVisibilityAndShareLink:
+    def test_private_event_hidden_from_public_listing_and_requires_invite_token(self):
+        owner = _make_user("vis_owner", "vis_owner@example.com", role=User.Role.OWNER)
+        pub_ev = _make_event(owner, title="Public Gala")
+        priv_ev = _make_event(owner, title="Secret VIP Dinner")
+        priv_ev.is_public = False
+        priv_ev.save(update_fields=["is_public"])
+
+        ticket = TicketType.objects.create(event=priv_ev, name="VIP", price=Decimal("0.00"), quantity=20)
+
+        anon = APIClient()
+
+        # 1. Public listing excludes private event and never leaks share_token
+        list_resp = anon.get("/api/events/")
+        assert list_resp.status_code == 200
+        titles = [e["title"] for e in list_resp.data["results"]]
+        assert "Public Gala" in titles
+        assert "Secret VIP Dinner" not in titles
+        assert all(e["share_token"] is None for e in list_resp.data["results"])
+
+        # 2. Direct access without ?invite= returns 404 for detail and tickets
+        assert anon.get(f"/api/events/{priv_ev.id}/").status_code == 404
+        assert anon.get(f"/api/events/{priv_ev.id}/?invite=wrong-token").status_code == 404
+        assert anon.get(f"/api/tickets/events/{priv_ev.id}/tickets/").status_code == 404
+
+        # 3. Direct access WITH valid ?invite= returns 200 for detail and tickets
+        ok_detail = anon.get(f"/api/events/{priv_ev.id}/?invite={priv_ev.share_token}")
+        assert ok_detail.status_code == 200
+        assert ok_detail.data["title"] == "Secret VIP Dinner"
+        assert ok_detail.data["share_token"] is None  # not leaked to non-owner
+
+        ok_tickets = anon.get(f"/api/tickets/events/{priv_ev.id}/tickets/?invite={priv_ev.share_token}")
+        assert ok_tickets.status_code == 200
+        assert len(ok_tickets.data["results"]) == 1
+
+        # 4. Registration without invite_token returns 403; with valid invite_token succeeds (201)
+        bad_reg = anon.post(
+            "/api/tickets/register/",
+            {
+                "event": str(priv_ev.id),
+                "ticket_type": str(ticket.id),
+                "full_name": "Uninvited Guest",
+                "email": "uninvited@example.com",
+                "phone_number": "+2348011111111",
+            },
+            format="json",
+        )
+        assert bad_reg.status_code == 403
+
+        good_reg = anon.post(
+            "/api/tickets/register/",
+            {
+                "event": str(priv_ev.id),
+                "ticket_type": str(ticket.id),
+                "full_name": "Invited Guest",
+                "email": "invited@example.com",
+                "phone_number": "+2348022222222",
+                "invite_token": str(priv_ev.share_token),
+            },
+            format="json",
+        )
+        assert good_reg.status_code == 201
+
+    def test_owner_can_regenerate_share_link_invalidating_old_token(self):
+        owner = _make_user("regen_owner", "regen_owner@example.com", role=User.Role.OWNER)
+        other_owner = _make_user("other_owner", "other_owner@example.com", role=User.Role.OWNER)
+        priv_ev = _make_event(owner, title="Private Boardroom")
+        priv_ev.is_public = False
+        priv_ev.save(update_fields=["is_public"])
+        old_token = str(priv_ev.share_token)
+
+        # Another owner cannot reset the link
+        other_client = APIClient()
+        other_client.force_authenticate(user=other_owner)
+        assert other_client.post(f"/api/events/{priv_ev.id}/regenerate-share-link/").status_code == 403
+
+        # Event owner resets the link
+        owner_client = APIClient()
+        owner_client.force_authenticate(user=owner)
+        resp = owner_client.post(f"/api/events/{priv_ev.id}/regenerate-share-link/")
+        assert resp.status_code == 200
+        new_token = resp.data["share_token"]
+        assert new_token != old_token
+
+        # Old link now returns 404; new link returns 200
+        anon = APIClient()
+        assert anon.get(f"/api/events/{priv_ev.id}/?invite={old_token}").status_code == 404
+        assert anon.get(f"/api/events/{priv_ev.id}/?invite={new_token}").status_code == 200
+
+
+@pytest.mark.django_db
+class TestPhotoMatchingPipelineAndBiometricPrivacy:
+    def test_guest_signup_links_orphaned_biometric_identity(self):
+        # Simulate guest selfie creating BiometricIdentity with user=None
+        bio = BiometricIdentity.objects.create(
+            email="guest_bio@example.com",
+            user=None,
+            face_encoding=[0.05] * 512,
+            status=BiometricIdentity.Status.READY,
+        )
+        from accounts.serializers.auth import AttendeeRegisterSerializer
+
+        serializer = AttendeeRegisterSerializer(
+            data={
+                "email": "guest_bio@example.com",
+                "first_name": "Guest",
+                "last_name": "User",
+                "password": "StrongPassword!123",
+                "password_confirm": "StrongPassword!123",
+            }
+        )
+        assert serializer.is_valid(), serializer.errors
+        with patch("accounts.serializers.auth.generate_and_send_otp"), patch(
+            "accounts.services.emails.send_welcome_email"
+        ):
+            user = serializer.save()
+
+        bio.refresh_from_db()
+        assert bio.user_id == user.id
+
+    def test_profile_edit_without_image_does_not_dispatch_biometrics(self):
+        user = _make_user("no_retrigger", "no_retrigger@example.com", role=User.Role.ATTENDEE)
+        client = APIClient()
+        client.force_authenticate(user=user)
+
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            resp = client.patch("/api/profile/", {"first_name": "UpdatedName"}, format="json")
+
+        assert resp.status_code == 200
+        assert resp.data["first_name"] == "UpdatedName"
+        assert resp.data["biometric_status"] == BiometricIdentity.Status.NOT_SET
+        mock_dispatch.assert_not_called()
+
+    def test_vendor_watermark_task_dispatches_face_extraction(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from events.models.vendor import EventVendor, InvitedEventMedia
+        from events.tasks import process_watermark_for_media
+
+        owner = _make_user("wm_owner", "wm_owner@example.com", role=User.Role.OWNER)
+        vendor = _make_user("wm_vendor", "wm_vendor@example.com", role=User.Role.VENDOR)
+        event = _make_event(owner, title="Watermark Gala")
+        ev_vendor = EventVendor.objects.create(
+            event=event,
+            vendor=vendor,
+            invited_email=vendor.email,
+            role="PHOTOGRAPHER",
+            is_confirmed=True,
+        )
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color=(120, 180, 220)).save(buf, format="JPEG")
+        raw_file = SimpleUploadedFile("sample.jpg", buf.getvalue(), content_type="image/jpeg")
+        invited_media = InvitedEventMedia.objects.create(event_vendor=ev_vendor, raw_image=raw_file)
+
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            process_watermark_for_media(invited_media.id)
+
+        invited_media.refresh_from_db()
+        assert invited_media.is_processed is True
+        created_photo = Photo.objects.filter(event=event, uploader=vendor).first()
+        assert created_photo is not None
+        mock_dispatch.assert_called_once_with(
+            "extract_faces_from_photos", {"photo_ids": [str(created_photo.id)]}
+        )
+
+    def test_ai_consent_toggle_dispatches_retroactive_match_and_revokes_ai_photos(self):
+        owner = _make_user("con_owner", "con_owner@example.com", role=User.Role.OWNER)
+        attendee_user = _make_user("con_att", "con_att@example.com", role=User.Role.ATTENDEE)
+        stranger = _make_user("con_stranger", "con_stranger@example.com", role=User.Role.ATTENDEE)
+        event = _make_event(owner, title="Consent Summit")
+        ticket = TicketType.objects.create(event=event, name="General", price=Decimal("0.00"), quantity=50)
+        attendee_profile = AttendeeProfile.objects.create(
+            user=attendee_user, email=attendee_user.email, full_name="Consent Attendee"
+        )
+        reg = EventRegistration.objects.create(
+            event=event,
+            ticket_type=ticket,
+            attendee=attendee_profile,
+            attendee_email=attendee_user.email,
+            ai_consent=False,
+        )
+        photo = Photo.objects.create(event=event, uploader=owner, media_file="events/p1.jpg")
+        UserPhoto.objects.create(
+            user=attendee_user, photo=photo, event=event, confidence_score=0.92, source="AI"
+        )
+
+        # Stranger gets 404
+        stranger_client = APIClient()
+        stranger_client.force_authenticate(user=stranger)
+        assert stranger_client.patch(
+            f"/api/attendee/registrations/{reg.id}/ai-consent/", {"ai_consent": True}, format="json"
+        ).status_code == 404
+
+        # Owner of registration enables ai_consent -> dispatches match_user_event_photos
+        client = APIClient()
+        client.force_authenticate(user=attendee_user)
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            resp_on = client.patch(
+                f"/api/attendee/registrations/{reg.id}/ai-consent/", {"ai_consent": True}, format="json"
+            )
+        assert resp_on.status_code == 200
+        assert resp_on.data["ai_consent"] is True
+        mock_dispatch.assert_called_once_with(
+            "match_user_event_photos",
+            {"user_id": str(attendee_user.id), "event_id": str(event.id)},
+        )
+
+        # Disabling ai_consent deletes AI-matched UserPhoto rows
+        resp_off = client.patch(
+            f"/api/attendee/registrations/{reg.id}/ai-consent/", {"ai_consent": False}, format="json"
+        )
+        assert resp_off.status_code == 200
+        assert resp_off.data["ai_consent"] is False
+        assert UserPhoto.objects.filter(user=attendee_user, event=event, source="AI").count() == 0
+
+    def test_delete_biometrics_wipes_identity_consent_and_ai_photos(self):
+        owner = _make_user("del_owner", "del_owner@example.com", role=User.Role.OWNER)
+        user = _make_user("del_user", "del_user@example.com", role=User.Role.ATTENDEE)
+        event = _make_event(owner, title="Privacy Conf")
+        ticket = TicketType.objects.create(event=event, name="General", price=Decimal("0.00"), quantity=50)
+        profile = AttendeeProfile.objects.create(
+            user=user, email=user.email, full_name="Delete Me", reference_image="attendee_references/selfie.jpg"
+        )
+        reg = EventRegistration.objects.create(
+            event=event,
+            ticket_type=ticket,
+            attendee=profile,
+            attendee_email=user.email,
+            ai_consent=True,
+        )
+        BiometricIdentity.objects.create(
+            email=user.email,
+            user=user,
+            face_encoding=[0.1] * 512,
+            status=BiometricIdentity.Status.READY,
+        )
+        photo = Photo.objects.create(event=event, uploader=owner, media_file="events/p2.jpg")
+        UserPhoto.objects.create(
+            user=user, photo=photo, event=event, confidence_score=0.95, source="AI"
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=user)
+        resp = client.delete("/api/profile/biometrics/")
+        assert resp.status_code == 200
+        assert resp.data["biometrics_deleted"] == 1
+        assert resp.data["ai_photos_removed"] == 1
+        assert resp.data["registrations_updated"] == 1
+
+        assert BiometricIdentity.objects.filter(email=user.email).count() == 0
+        profile.refresh_from_db()
+        assert not profile.reference_image
+        reg.refresh_from_db()
+        assert reg.ai_consent is False
+        assert UserPhoto.objects.filter(user=user, source="AI").count() == 0

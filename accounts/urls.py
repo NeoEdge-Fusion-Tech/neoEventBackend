@@ -23,6 +23,7 @@ urlpatterns = [
 
     #  --- User profile management ────────────────────────────────────
     path("profile/", profiles.AttendeeProfileUpdateView.as_view(), name="base-profile"),
+    path("profile/biometrics/", profiles.DeleteBiometricDataView.as_view(), name="delete-biometrics"),
     path("me/", profiles.EventOwnerProfileUpdateView.as_view(), name="owner-profile"),
     path("vendor/profile/", profiles.VendorProfileUpdateView.as_view(), name="vendor-profile"),
 

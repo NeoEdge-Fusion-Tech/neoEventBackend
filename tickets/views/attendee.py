@@ -361,3 +361,68 @@ class TransferRegistrationView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+@extend_schema(tags=["Attendee Dashboard"])
+class UpdateRegistrationAIConsentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="Toggle AI Photo Matching Consent",
+        description=(
+            "Grant or revoke AI facial recognition photo matching consent for a specific event registration. "
+            "Granting consent triggers retroactive matching against existing event photos; revoking removes AI-matched links."
+        ),
+    )
+    def patch(self, request, id):
+        registration = get_object_or_404(
+            EventRegistration.objects.select_related("event", "attendee"),
+            id=id,
+            attendee_email=request.user.email,
+        )
+
+        if "ai_consent" not in request.data:
+            return Response(
+                {"detail": "Field 'ai_consent' (boolean) is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_val = request.data.get("ai_consent")
+        if isinstance(raw_val, str):
+            new_consent = raw_val.strip().lower() in ("true", "1", "yes")
+        else:
+            new_consent = bool(raw_val)
+
+        registration.ai_consent = new_consent
+        registration.save(update_fields=["ai_consent"])
+
+        if new_consent:
+            from core.sqs import dispatch_task
+
+            dispatch_task(
+                "match_user_event_photos",
+                {
+                    "user_id": str(request.user.id),
+                    "event_id": str(registration.event_id),
+                },
+            )
+            message = "AI photo matching enabled. Scanning event photos for your face."
+        else:
+            from photos.models import UserPhoto
+
+            deleted_count, _ = UserPhoto.objects.filter(
+                user=request.user,
+                event=registration.event,
+                source="AI",
+            ).delete()
+            message = f"AI photo matching disabled ({deleted_count} AI-matched photo link(s) removed)."
+
+        return Response(
+            {
+                "id": str(registration.id),
+                "event_id": str(registration.event_id),
+                "ai_consent": registration.ai_consent,
+                "message": message,
+            },
+            status=status.HTTP_200_OK,
+        )
