@@ -617,3 +617,99 @@ class TestPhotoMatchingPipelineAndBiometricPrivacy:
         reg.refresh_from_db()
         assert reg.ai_consent is False
         assert UserPhoto.objects.filter(user=user, source="AI").count() == 0
+
+    def test_confirm_bulk_s3_upload_accepts_long_minio_and_s3_urls(self):
+        owner = _make_user("bulk_owner", "bulk_owner@example.com", role=User.Role.OWNER)
+        event = _make_event(owner, title="Annual Tech Founders Conference 2026")
+        long_url = (
+            f"http://localhost:9000/neoevent-local/events/Annual_Tech_Founders_Conference_2026_{event.id}"
+            f"/gallery/images/12345678-1234-5678-1234-567812345678_DSC_09876_highres_final.jpg"
+        )
+        assert len(long_url) > 150
+
+        client = APIClient()
+        client.force_authenticate(user=owner)
+        with patch("core.sqs.dispatch_task") as mock_dispatch:
+            resp = client.post(
+                f"/api/photos/events/{event.id}/confirm-bulk-s3-upload/",
+                {"full_urls": [long_url]},
+                format="json",
+            )
+
+        assert resp.status_code == 200
+        saved = Photo.objects.filter(event=event).first()
+        assert saved is not None
+        assert saved.media_file.name == long_url
+        mock_dispatch.assert_called_once_with(
+            "extract_faces_from_photos", {"photo_ids": [str(saved.id)]}
+        )
+
+    def test_guest_shadow_account_claim_requires_otp_before_activating_password(self):
+        # 1. Create a guest shadow user (as EventRegistrationSerializer does) with unusable password
+        shadow = User.objects.create(
+            username="shadow_guest@example.com",
+            email="shadow_guest@example.com",
+            role=User.Role.ATTENDEE,
+            is_active=True,
+        )
+        shadow.set_unusable_password()
+        shadow.save()
+        AttendeeProfile.objects.create(
+            user=shadow, email=shadow.email, full_name="Shadow Guest"
+        )
+        bio = BiometricIdentity.objects.create(
+            email=shadow.email, user=shadow, face_encoding=[0.08] * 512, status=BiometricIdentity.Status.READY
+        )
+
+        client = APIClient()
+
+        # 2. Guest submits attendee signup with same email -> 201 account_claimed=True, OTP sent
+        with patch("accounts.utils.otp.send_otp_email"):
+            reg_resp = client.post(
+                "/api/account/attendee/register/",
+                {
+                    "email": "shadow_guest@example.com",
+                    "first_name": "Shadow",
+                    "last_name": "Claimed",
+                    "password": "ClaimedPassword!2026",
+                    "password_confirm": "ClaimedPassword!2026",
+                },
+                format="json",
+            )
+        assert reg_resp.status_code == 201, reg_resp.data
+        assert reg_resp.data["account_claimed"] is True
+
+        # Password MUST still be unusable until OTP is verified!
+        shadow.refresh_from_db()
+        assert shadow.has_usable_password() is False
+        assert shadow.email_verification_otp is not None
+
+        # 3. Verify email OTP -> activates password, returns JWT, preserves BiometricIdentity
+        otp_resp = client.post(
+            "/api/auth/verify-email/",
+            {"email": "shadow_guest@example.com", "otp": shadow.email_verification_otp},
+            format="json",
+        )
+        assert otp_resp.status_code == 200, otp_resp.data
+        assert "access" in otp_resp.data
+
+        shadow.refresh_from_db()
+        assert shadow.is_email_verified is True
+        assert shadow.has_usable_password() is True
+        assert shadow.check_password("ClaimedPassword!2026") is True
+        bio.refresh_from_db()
+        assert bio.user_id == shadow.id
+
+        # 4. Subsequent signup attempt with the now-claimed email is rejected (400)
+        dup_resp = client.post(
+            "/api/account/attendee/register/",
+            {
+                "email": "shadow_guest@example.com",
+                "first_name": "Attacker",
+                "last_name": "User",
+                "password": "AnotherPassword!2026",
+                "password_confirm": "AnotherPassword!2026",
+            },
+            format="json",
+        )
+        assert dup_resp.status_code == 400

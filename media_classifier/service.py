@@ -48,7 +48,8 @@ def get_face_app() -> FaceAnalysis:
     if _face_app is None:
         with _face_app_lock:
             if _face_app is None:
-                app = FaceAnalysis(name="buffalo_s")
+                model_name = os.getenv("INSIGHTFACE_MODEL_NAME", "buffalo_l")
+                app = FaceAnalysis(name=model_name)
                 ctx_id = int(os.getenv("INSIGHTFACE_CTX_ID", "0"))
                 try:
                     app.prepare(ctx_id=ctx_id, det_size=(640, 640))
@@ -106,8 +107,15 @@ def read_image_from_disk(file_path: str):
     return img
 
 
+def _encode_url_path(url: str) -> str:
+    """Percent-encode spaces and non-ASCII characters in the URL path without double-encoding."""
+    parsed = urllib.parse.urlsplit(url)
+    encoded_path = urllib.parse.quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, encoded_path, parsed.query, parsed.fragment))
+
+
 def read_image_from_url(image_url: str):
-    fetch_url = _rewrite_local_s3_url(image_url)
+    fetch_url = _encode_url_path(_rewrite_local_s3_url(image_url))
     _validate_remote_url(fetch_url)
     try:
         req = urllib.request.Request(fetch_url, headers={"User-Agent": "NeoEvent-AI/1.0"})
@@ -230,7 +238,7 @@ def match_user_against_existing_event_photos(user_id: str, event_ids: list[str],
         logger.info("No active face encoding for user %s; skipping retroactive match.", user_id)
         return 0
 
-    threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.4"))
+    threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.6"))
     distance_expr = PhotoFaceModel.face_embedding.cosine_distance(identity.face_encoding)
 
     rows = db.execute(
@@ -401,7 +409,7 @@ def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, cons
         db.execute(delete(PhotoFaceModel).where(PhotoFaceModel.photo_id == photo_uuid))
 
         consented_uuids = _parse_uuids(consented_user_ids)
-        threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.4"))
+        threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.6"))
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         mapped_any = False
 

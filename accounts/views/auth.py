@@ -298,9 +298,15 @@ class AttendeeRegistrationView(generics.CreateAPIView):
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
         attendee = getattr(user, "attendee_profile", None)
+        claimed = bool(getattr(user, "_claimed_guest", False))
         return Response(
             {
-                "message": "Attendee account created successfully.",
+                "message": (
+                    "We found your guest event registration! Enter the 6-digit code sent to your email to claim your account."
+                    if claimed
+                    else "Attendee account created successfully."
+                ),
+                "account_claimed": claimed,
                 "user_id": user.id,
                 "registration_code": attendee.registration_code if attendee else None,
                 "attendee_id": attendee.id if attendee else None,
@@ -348,6 +354,30 @@ class VerifyEmailOTPView(APIView):
                 return Response({"detail": "OTP has expired. Please request a new one."}, status=status.HTTP_400_BAD_REQUEST)
                 
         # Verification successful
+        from django.core.cache import cache
+
+        pending_claim = cache.get(f"guest_claim:{user.id}")
+        if pending_claim:
+            if pending_claim.get("password_hash"):
+                user.password = pending_claim["password_hash"]
+            if pending_claim.get("first_name"):
+                user.first_name = pending_claim["first_name"]
+            if pending_claim.get("last_name"):
+                user.last_name = pending_claim["last_name"]
+            if pending_claim.get("phone_number"):
+                user.phone_number = pending_claim["phone_number"]
+            cache.delete(f"guest_claim:{user.id}")
+
+            # Sync updated name/phone to AttendeeProfile if present
+            attendee = getattr(user, "attendee_profile", None)
+            if attendee:
+                full_name = f"{user.first_name} {user.last_name}".strip()
+                if full_name:
+                    attendee.full_name = full_name
+                if user.phone_number and not attendee.phone_number:
+                    attendee.phone_number = user.phone_number
+                attendee.save(update_fields=["full_name", "phone_number"])
+
         user.is_email_verified = True
         user.email_verification_otp = None
         user.email_verification_otp_created_at = None

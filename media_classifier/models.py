@@ -5,12 +5,13 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from pgvector.sqlalchemy import Vector
 from .database import Base
 
+
 class PhotoModel(Base):
     __tablename__ = 'photos_photo'
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = Column(UUID(as_uuid=True))
     ai_status = Column(String(20))
-    media_file = Column(String(255))
+    media_file = Column(String(500))
 
 class PhotoFaceModel(Base):
     __tablename__ = 'photos_photoface'
