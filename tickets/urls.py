@@ -12,6 +12,7 @@ from .views import (
     MyRegistrationDetailView,
     CancelRegistrationView,
     TransferRegistrationView,
+    UpdateRegistrationAIConsentView,
     MyActiveTicketsView,
     MyAttendeeProfileView,
     PaymentHistoryView,
@@ -62,6 +63,7 @@ urlpatterns = [
 
     path("attendee/registrations/<uuid:id>/cancel/", CancelRegistrationView.as_view(), name="cancel-registration",),
     path("attendee/registrations/<uuid:id>/transfer/", TransferRegistrationView.as_view(), name="transfer-registration",),
+    path("attendee/registrations/<uuid:id>/ai-consent/", UpdateRegistrationAIConsentView.as_view(), name="registration-ai-consent",),
 
     path('attendee/tickets/active/', MyActiveTicketsView.as_view(), name='active-tickets'),
     

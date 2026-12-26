@@ -8,6 +8,7 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')
 django.setup()
 
 from photos.tasks import notify_users_of_mapped_gallery, extract_faces_from_photos
+from accounts.tasks import process_biometric_image, match_user_event_photos
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,27 @@ def lambda_handler(event, context):
                 
                 result = extract_faces_from_photos(photo_ids)
                 logger.info(f"Face extraction queued/completed successfully.")
+
+            elif task_name == "process_biometric_image":
+                email = payload.get("email")
+                image_url = payload.get("image_url")
+                user_id = payload.get("user_id")
+                if not email or not image_url:
+                    logger.error("Missing email or image_url in process_biometric_image payload")
+                    continue
+
+                result = process_biometric_image(email, image_url, user_id)
+                logger.info(f"Biometric extraction completed for {email}: {result}")
+
+            elif task_name == "match_user_event_photos":
+                user_id = payload.get("user_id")
+                event_id = payload.get("event_id")
+                if not user_id or not event_id:
+                    logger.error("Missing user_id or event_id in match_user_event_photos payload")
+                    continue
+
+                result = match_user_event_photos(user_id, event_id)
+                logger.info(f"Retroactive photo match completed for user {user_id} event {event_id}: {result}")
                 
             else:
                 logger.warning(f"Unknown task name received: {task_name}")

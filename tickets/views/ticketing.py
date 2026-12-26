@@ -32,8 +32,21 @@ class EventTicketTypeListView(generics.ListAPIView):
     permission_classes = [AllowAny]
 
     def get_queryset(self):
+        from rest_framework.exceptions import NotFound
+
+        event = get_object_or_404(Event, id=self.kwargs["event_id"])
+        user = self.request.user
+        is_owner_or_admin = bool(
+            user
+            and user.is_authenticated
+            and (event.owner_id == user.id or getattr(user, "role", None) == "ADMIN")
+        )
+        invite_token = self.request.query_params.get("invite")
+        if not event.is_public and not is_owner_or_admin and not event.has_valid_invite(invite_token):
+            raise NotFound("Event not found.")
+
         return TicketType.objects.filter(
-            event_id=self.kwargs["event_id"],
+            event=event,
             is_active=True,
         )
 

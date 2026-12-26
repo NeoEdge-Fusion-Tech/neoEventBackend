@@ -308,7 +308,21 @@ class PersonalGalleryZipView(APIView):
 
                 try:
                     if raw_name.startswith(("http://", "https://")):
-                        with urllib.request.urlopen(raw_name, timeout=15) as resp:
+                        from urllib.parse import quote, urlsplit, urlunsplit
+
+                        fetch_url = raw_name
+                        public_ep = (getattr(settings, "AWS_S3_PUBLIC_ENDPOINT_URL", None) or "").rstrip("/")
+                        internal_ep = (getattr(settings, "AWS_S3_ENDPOINT_URL", None) or "").rstrip("/")
+                        if public_ep and internal_ep and (
+                            fetch_url.startswith(public_ep + "/") or fetch_url == public_ep
+                        ):
+                            fetch_url = internal_ep + fetch_url[len(public_ep):]
+
+                        parsed = urlsplit(fetch_url)
+                        encoded_path = quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+                        fetch_url = urlunsplit((parsed.scheme, parsed.netloc, encoded_path, parsed.query, parsed.fragment))
+
+                        with urllib.request.urlopen(fetch_url, timeout=15) as resp:
                             file_bytes = resp.read()
                     else:
                         with file_field.open('rb') as f:

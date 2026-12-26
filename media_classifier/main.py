@@ -8,8 +8,13 @@ from fastapi import FastAPI, BackgroundTasks, Depends, Header, HTTPException, st
 from sqlalchemy import text
 
 from .database import SessionLocal
-from .schemas import ProcessBatchRequest, ProcessReferenceRequest
-from .service import get_face_app, process_and_map_photo, process_reference_image
+from .schemas import MatchUserEventRequest, ProcessBatchRequest, ProcessReferenceRequest
+from .service import (
+    get_face_app,
+    match_user_against_existing_event_photos,
+    process_and_map_photo,
+    process_reference_image,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +58,16 @@ def process_reference(email: str, image_url: str, user_id: str | None = None):
         process_reference_image(email, image_url, db, user_id)
     except Exception as e:
         logger.exception("Reference processing failed for %s: %s", email, e)
+    finally:
+        db.close()
+
+
+def match_user_event(user_id: str, event_id: str):
+    db = SessionLocal()
+    try:
+        match_user_against_existing_event_photos(user_id, [event_id], db)
+    except Exception as e:
+        logger.exception("Retroactive match failed for user %s event %s: %s", user_id, event_id, e)
     finally:
         db.close()
 
@@ -102,6 +117,21 @@ async def process_reference_endpoint(
 ):
     background_tasks.add_task(process_reference, request.email, request.image_url, request.user_id)
     return {"status": "reference_processing_started"}
+
+
+@app.post(
+    "/match-user-event",
+    tags=["AI Processing"],
+    summary="Retroactively Match Consented User Against Existing Event Photos",
+    description="Matches an attendee's stored 512D face embedding against already-extracted PhotoFace vectors for a specific event.",
+    dependencies=[Depends(verify_internal_api_key)],
+)
+async def match_user_event_endpoint(
+    request: MatchUserEventRequest,
+    background_tasks: BackgroundTasks,
+):
+    background_tasks.add_task(match_user_event, request.user_id, request.event_id)
+    return {"status": "retroactive_matching_started"}
 
 
 if __name__ == "__main__":

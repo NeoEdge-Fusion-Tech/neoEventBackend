@@ -67,6 +67,14 @@ def dispatch_task(task_name: str, payload: dict):
             )
             return True
 
+        elif task_name == "match_user_event_photos":
+            from accounts.tasks import match_user_event_photos
+            match_user_event_photos.delay(
+                payload.get("user_id"),
+                payload.get("event_id"),
+            )
+            return True
+
         else:
             logger.error(f"Unknown Celery task: {task_name}")
             return False

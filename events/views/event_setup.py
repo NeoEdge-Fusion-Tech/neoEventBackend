@@ -110,7 +110,8 @@ class EventDetailView(generics.RetrieveAPIView):
             and user.is_authenticated
             and (obj.owner_id == user.id or user.role == user.Role.ADMIN)
         )
-        if not obj.is_public and not is_owner_or_admin:
+        invite_token = self.request.query_params.get("invite")
+        if not obj.is_public and not is_owner_or_admin and not obj.has_valid_invite(invite_token):
             # 404 instead of 403 so we don't reveal that a private event exists
             raise NotFound("Event not found.")
 
@@ -206,3 +207,20 @@ class EventTriggerClassificationView(APIView):
             num_batches += 1
             
         return Response({"message": f"Triggered classification for {len(photo_ids)} photos in {num_batches} batches."})
+
+
+@extend_schema(
+    tags=["Event Management"],
+    summary="Regenerate Private Event Share Link",
+    description="Rotates the event's share_token, immediately invalidating any previously shared private invite link."
+)
+class EventRegenerateShareLinkView(APIView):
+    permission_classes = [IsAuthenticated, IsEventOwnerRole]
+
+    def post(self, request, id):
+        import uuid
+        event = generics.get_object_or_404(Event, id=id)
+        self.check_object_permissions(request, event)
+        event.share_token = uuid.uuid4()
+        event.save(update_fields=["share_token"])
+        return Response({"share_token": str(event.share_token)})

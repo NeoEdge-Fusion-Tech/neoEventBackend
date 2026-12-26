@@ -40,6 +40,7 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
     reference_image = serializers.ImageField(required=False, write_only=True)
     ai_consent = serializers.BooleanField(required=False, default=False)
     promo_code = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    invite_token = serializers.CharField(write_only=True, required=False, allow_blank=True)
     answers = serializers.ListField(child=serializers.DictField(), required=False, write_only=True)
 
     class Meta:
@@ -47,7 +48,7 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
         fields = (
             "id", "event", "ticket_type", "full_name", "email", "phone_number", 
             "group_name", "attendees", "registration_code", "status", "registered_at",
-            "reference_image", "ai_consent", "promo_code", "answers"
+            "reference_image", "ai_consent", "promo_code", "invite_token", "answers"
         )
         read_only_fields = (
             "registration_code", "status", "registered_at",
@@ -79,6 +80,22 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
         event = attrs["event"]
         ticket_type = attrs["ticket_type"]
         attendees = self.initial_data.get("attendees")
+
+        # ---------------------------------------------------
+        # Enforce invite token for private events
+        # ---------------------------------------------------
+        invite_token = attrs.pop("invite_token", None) or self.initial_data.get("invite_token")
+        if not event.is_public:
+            request = self.context.get("request")
+            user = getattr(request, "user", None)
+            is_owner_or_admin = bool(
+                user
+                and user.is_authenticated
+                and (event.owner_id == user.id or getattr(user, "role", None) == "ADMIN")
+            )
+            if not is_owner_or_admin and not event.has_valid_invite(invite_token):
+                from rest_framework.exceptions import PermissionDenied
+                raise PermissionDenied("A valid invite link is required to register for this private event.")
 
         # ---------------------------------------------------
         # Ensure event is open for registration
@@ -237,8 +254,12 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
                     if ref_img and getattr(ref_img, "size", None):
                         attendee.reference_image = ref_img
                         attendee.save()
-                        # Trigger the AI embedding task asynchronously
-                        process_biometric_image.delay(attendee.email, attendee.reference_image.url, user_id=str(user.id))
+                        # Trigger the AI embedding task asynchronously via unified dispatcher
+                        from core.sqs import dispatch_task
+                        dispatch_task(
+                            "process_biometric_image",
+                            {"email": attendee.email, "image_url": attendee.reference_image.url, "user_id": str(user.id)},
+                        )
 
                     reg = EventRegistration.objects.create(
                         event=event,
@@ -311,8 +332,12 @@ class EventRegistrationSerializer(serializers.ModelSerializer):
                 if reference_image:
                     attendee.reference_image = reference_image
                     attendee.save()
-                    # Trigger the AI embedding task asynchronously
-                    process_biometric_image.delay(attendee.email, attendee.reference_image.url, user_id=str(user.id))
+                    # Trigger the AI embedding task asynchronously via unified dispatcher
+                    from core.sqs import dispatch_task
+                    dispatch_task(
+                        "process_biometric_image",
+                        {"email": attendee.email, "image_url": attendee.reference_image.url, "user_id": str(user.id)},
+                    )
 
                 registration = EventRegistration.objects.create(
                     attendee=attendee,

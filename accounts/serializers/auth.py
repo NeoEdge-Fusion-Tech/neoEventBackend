@@ -168,23 +168,97 @@ class AttendeeRegistrationSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         profile = AttendeeProfile.objects.create(**validated_data)
         if profile.reference_image:
-            from ..tasks import process_biometric_image
-            # No user ID yet, so we just pass the email and image
-            process_biometric_image.delay(profile.email, profile.reference_image.url, None)
+            from core.sqs import dispatch_task
+            # No user ID yet, so we pass the email and image via the unified task dispatcher
+            dispatch_task(
+                "process_biometric_image",
+                {"email": profile.email, "image_url": profile.reference_image.url, "user_id": None},
+            )
         return profile
         
                  
 class AttendeeRegisterSerializer(BaseRegisterSerializer):
+    email = serializers.EmailField()
+    username = serializers.CharField(required=False, allow_blank=True, default="")
     phone_number = serializers.CharField(required=False, allow_blank=True)
 
     class Meta(BaseRegisterSerializer.Meta):
         fields = (
-            "username", "email", "phone_number", "password", "password_confirm", 
+            "username", "email", "phone_number", "password", "password_confirm",
             "first_name", "last_name"
         )
 
+    def validate(self, attrs):
+        email = (attrs.get("email") or "").strip().lower()
+        attrs["email"] = email
+        if not attrs.get("username"):
+            attrs["username"] = email
+
+        if attrs["password"] != attrs["password_confirm"]:
+            raise serializers.ValidationError({"password_confirm": "Passwords do not match."})
+        validate_password(attrs["password"])
+
+        existing_user = User.objects.filter(email__iexact=email).first()
+        if existing_user:
+            if existing_user.has_usable_password():
+                raise serializers.ValidationError(
+                    {"email": "An account with this email already exists. Please log in instead."}
+                )
+            # Shadow user created during guest event registration -> eligible for OTP-verified claim
+            self._shadow_user = existing_user
+        else:
+            self._shadow_user = None
+            if User.objects.filter(username__iexact=attrs["username"]).exists():
+                raise serializers.ValidationError({"username": "A user with that username already exists."})
+
+        return attrs
+
     def create(self, validated_data):
+        from django.contrib.auth.hashers import make_password
+        from django.core.cache import cache
+        from ..models.biometrics import BiometricIdentity
+
         phone_number = validated_data.pop("phone_number", "")
+        shadow_user = getattr(self, "_shadow_user", None)
+
+        if shadow_user is not None:
+            raw_password = validated_data.pop("password")
+            validated_data.pop("password_confirm", None)
+            with transaction.atomic():
+                # Never overwrite the shadow user's password until email OTP is verified
+                cache.set(
+                    f"guest_claim:{shadow_user.id}",
+                    {
+                        "password_hash": make_password(raw_password),
+                        "first_name": validated_data.get("first_name", ""),
+                        "last_name": validated_data.get("last_name", ""),
+                        "phone_number": phone_number,
+                    },
+                    timeout=15 * 60,
+                )
+
+                # Ensure AttendeeProfile & BiometricIdentity are linked
+                attendee = AttendeeProfile.objects.filter(email__iexact=shadow_user.email).first()
+                if attendee and not attendee.user_id:
+                    attendee.user = shadow_user
+                    attendee.save(update_fields=["user"])
+                elif not attendee:
+                    AttendeeProfile.objects.create(
+                        user=shadow_user,
+                        email=shadow_user.email,
+                        full_name=f"{validated_data.get('first_name', '')} {validated_data.get('last_name', '')}".strip()
+                        or shadow_user.username,
+                        phone_number=phone_number,
+                    )
+
+                BiometricIdentity.objects.filter(
+                    email__iexact=shadow_user.email, user__isnull=True
+                ).update(user=shadow_user)
+
+                generate_and_send_otp(shadow_user)
+                shadow_user._claimed_guest = True
+                return shadow_user
+
         with transaction.atomic():
             validated_data['role'] = User.Role.ATTENDEE
             validated_data['onboarding_status'] = User.OnboardingStatus.PENDING_EMAIL
@@ -193,7 +267,7 @@ class AttendeeRegisterSerializer(BaseRegisterSerializer):
             user = super().create(validated_data)
             
             # Check if an AttendeeProfile already exists for this email (e.g. from event registration)
-            attendee = AttendeeProfile.objects.filter(email=user.email).first()
+            attendee = AttendeeProfile.objects.filter(email__iexact=user.email).first()
             if attendee:
                 attendee.user = user
                 if not attendee.phone_number:
@@ -207,6 +281,9 @@ class AttendeeRegisterSerializer(BaseRegisterSerializer):
                     phone_number=phone_number,
                 )
                 
+            # Link any orphaned BiometricIdentity created during guest registration to this user
+            BiometricIdentity.objects.filter(email__iexact=user.email, user__isnull=True).update(user=user)
+
             # Send the welcome email since they EXPRESSLY signed up for a platform account!
             from ..services.emails import send_welcome_email
             send_welcome_email(attendee)
