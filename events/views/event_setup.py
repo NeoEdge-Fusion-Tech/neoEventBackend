@@ -1,6 +1,8 @@
 # events/views/event_setup.py
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from rest_framework import generics
+from rest_framework.views import APIView
+from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.exceptions import NotFound
 
@@ -31,7 +33,7 @@ class EventCreateView(generics.CreateAPIView):
 class EventListView(generics.ListAPIView):
     serializer_class = EventListSerializer
     permission_classes = [AllowAny]
-    queryset = Event.objects.filter(is_public=True).select_related("owner")
+    queryset = Event.objects.filter(is_public=True, is_archived=False).select_related("owner")
 
 
 @extend_schema(
@@ -111,6 +113,8 @@ class EventDetailView(generics.RetrieveAPIView):
             and (obj.owner_id == user.id or user.role == user.Role.ADMIN)
         )
         invite_token = self.request.query_params.get("invite")
+        if obj.is_archived and not is_owner_or_admin:
+            raise NotFound("Event not found.")
         if not obj.is_public and not is_owner_or_admin and not obj.has_valid_invite(invite_token):
             # 404 instead of 403 so we don't reveal that a private event exists
             raise NotFound("Event not found.")
@@ -137,13 +141,78 @@ class EventUpdateView(generics.UpdateAPIView):
 
 @extend_schema(
     tags=["Event Management"],
-    summary="Delete an event",
-    description="Permanently remove an event. Restricted to the event owner."
+    summary="Archive or delete an event",
+    description=(
+        "Safely archives events that have photos or registrations so attendee memories and payment records "
+        "are preserved. Empty drafts (0 photos, 0 registrations) or explicit ?force=true requests are hard-deleted."
+    )
 )
 class EventDeleteView(generics.DestroyAPIView):
     permission_classes = [IsAuthenticated, IsEventOwnerRole]
     queryset = Event.objects.all()
     lookup_field = "id"
+
+    def destroy(self, request, *args, **kwargs):
+        from django.utils import timezone
+        from rest_framework.response import Response
+
+        instance = self.get_object()
+        photo_count = instance.photos.count()
+        reg_count = instance.registrations.count()
+        force = str(request.query_params.get("force", "")).strip().lower() in ("1", "true", "yes")
+
+        if (photo_count > 0 or reg_count > 0) and not force:
+            instance.is_archived = True
+            instance.archived_at = timezone.now()
+            instance.is_public = False
+            instance.save(update_fields=["is_archived", "archived_at", "is_public"])
+            return Response(
+                {
+                    "action": "archived",
+                    "detail": (
+                        f"Event archived to preserve {photo_count} photo(s) and {reg_count} registration(s). "
+                        "Attendees can still view and download their matched memories."
+                    ),
+                    "photo_count": photo_count,
+                    "registered_count": reg_count,
+                },
+                status=200,
+            )
+
+        self.perform_destroy(instance)
+        return Response(
+            {
+                "action": "deleted",
+                "detail": "Event permanently deleted.",
+                "photo_count": photo_count,
+                "registered_count": reg_count,
+            },
+            status=200,
+        )
+
+
+@extend_schema(
+    tags=["Event Management"],
+    summary="Restore an archived event",
+    description="Restores a previously archived event back to the organizer's active dashboard."
+)
+class EventRestoreView(APIView):
+    permission_classes = [IsAuthenticated, IsEventOwnerRole]
+
+    def post(self, request, id):
+        event = generics.get_object_or_404(Event, id=id)
+        self.check_object_permissions(request, event)
+        event.is_archived = False
+        event.archived_at = None
+        event.save(update_fields=["is_archived", "archived_at"])
+        return Response(
+            {
+                "action": "restored",
+                "detail": f'"{event.title}" has been restored.',
+                "id": str(event.id),
+            },
+            status=200,
+        )
 
 
 from rest_framework.views import APIView

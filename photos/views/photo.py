@@ -364,6 +364,60 @@ class UserPhotoCountView(APIView):
 
 @extend_schema(
     tags=["Photos"],
+    summary="List attendee AI-matched photo albums grouped by event",
+    description="Returns the authenticated user's AI-matched photos grouped per event with up to 4 preview thumbnails each.",
+)
+class MyPhotoAlbumsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from ..models import UserPhoto
+
+        qs = (
+            UserPhoto.objects.filter(user=request.user)
+            .select_related("event", "photo")
+            .order_by("-created_at")
+        )
+
+        albums = {}
+        for up in qs:
+            ev = up.event
+            ev_id = str(ev.id)
+            if ev_id not in albums:
+                albums[ev_id] = {
+                    "event_id": ev_id,
+                    "event_title": ev.title,
+                    "event_start_date": ev.start_date,
+                    "event_end_date": ev.end_date,
+                    "venue_name": ev.venue_name or "",
+                    "photo_count": 0,
+                    "preview_photos": [],
+                }
+            album = albums[ev_id]
+            album["photo_count"] += 1
+            if len(album["preview_photos"]) < 4 and up.photo:
+                file_field = up.photo.raw_media_file or up.photo.media_file
+                url = ""
+                if file_field:
+                    try:
+                        url = file_field.url
+                    except Exception:
+                        url = str(file_field)
+                if url and not url.startswith(("http://", "https://")):
+                    url = request.build_absolute_uri(url)
+                album["preview_photos"].append(
+                    {
+                        "id": str(up.photo.id),
+                        "url": url,
+                        "confidence_score": up.confidence_score,
+                    }
+                )
+
+        return Response(list(albums.values()))
+
+
+@extend_schema(
+    tags=["Photos"],
     summary="List photos uploaded by a photographer",
 )
 class PhotographerPhotoListView(generics.ListAPIView):

@@ -713,3 +713,51 @@ class TestPhotoMatchingPipelineAndBiometricPrivacy:
             format="json",
         )
         assert dup_resp.status_code == 400
+
+    def test_event_delete_archives_when_photos_exist_and_preserves_attendee_memories(self):
+        owner = _make_user("arch_owner", "arch_owner@example.com", role=User.Role.OWNER)
+        attendee = _make_user("arch_att", "arch_att@example.com", role=User.Role.ATTENDEE)
+
+        # 1. Empty draft event -> hard deleted immediately
+        draft_ev = _make_event(owner, title="Empty Draft Event")
+        client = APIClient()
+        client.force_authenticate(user=owner)
+        del_draft = client.delete(f"/api/events/{draft_ev.id}/delete/")
+        assert del_draft.status_code == 200
+        assert del_draft.data["action"] == "deleted"
+        assert not Event.objects.filter(id=draft_ev.id).exists()
+
+        # 2. Event with photos -> archived on DELETE, preserving UserPhoto & hiding from public list
+        live_ev = _make_event(owner, title="Live Gala With Photos")
+        photo = Photo.objects.create(event=live_ev, uploader=owner, media_file="events/gala.jpg")
+        UserPhoto.objects.create(user=attendee, photo=photo, event=live_ev, confidence_score=0.91, source="AI")
+
+        del_live = client.delete(f"/api/events/{live_ev.id}/delete/")
+        assert del_live.status_code == 200
+        assert del_live.data["action"] == "archived"
+        live_ev.refresh_from_db()
+        assert live_ev.is_archived is True
+        assert live_ev.is_public is False
+
+        # Public listing excludes archived event
+        anon = APIClient()
+        pub_ids = [e["id"] for e in anon.get("/api/events/").data["results"]]
+        assert str(live_ev.id) not in pub_ids
+
+        # Attendee's My Memories album still preserves the photo!
+        att_client = APIClient()
+        att_client.force_authenticate(user=attendee)
+        albums = att_client.get("/api/photos/my-albums/").data
+        assert any(a["event_id"] == str(live_ev.id) and a["photo_count"] == 1 for a in albums)
+
+        # 3. Owner restores archived event
+        restore_resp = client.post(f"/api/events/{live_ev.id}/restore/")
+        assert restore_resp.status_code == 200
+        live_ev.refresh_from_db()
+        assert live_ev.is_archived is False
+
+        # 4. Explicit ?force=true hard-deletes
+        force_resp = client.delete(f"/api/events/{live_ev.id}/delete/?force=true")
+        assert force_resp.status_code == 200
+        assert force_resp.data["action"] == "deleted"
+        assert not Event.objects.filter(id=live_ev.id).exists()

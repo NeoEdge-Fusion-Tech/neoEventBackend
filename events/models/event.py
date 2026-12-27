@@ -55,6 +55,8 @@ class Event(UUIDPkField):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
     is_public = models.BooleanField(default=True)
     is_public_gallery_enabled = models.BooleanField(default=True)
+    is_archived = models.BooleanField(default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
     share_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     currency = models.CharField(max_length=10, default="USD")
     badge_template = models.TextField(

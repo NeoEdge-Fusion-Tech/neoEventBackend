@@ -26,7 +26,8 @@ from .views import (
     RetrySinglePhotoView,
     EventOwnerGalleryView,
     PersonalGalleryZipView,
-     UserPhotoCountView,
+    UserPhotoCountView,
+    MyPhotoAlbumsView,
     PhotographerPhotoListView,
     NotifyAttendeesView,
     GeneratePresignedUrlView,
@@ -40,6 +41,12 @@ urlpatterns = [
         "stats/count/",
         UserPhotoCountView.as_view(),
         name="photo-count",
+    ),
+
+    path(
+        "my-albums/",
+        MyPhotoAlbumsView.as_view(),
+        name="my-photo-albums",
     ),
 
     path(

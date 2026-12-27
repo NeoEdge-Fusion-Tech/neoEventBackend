@@ -91,6 +91,7 @@ class UserPhoto(UUIDPkField):
     )
     confidence_score = models.FloatField(default=0.0)
     source = models.CharField(max_length=50, default='AI')
+    notified_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         unique_together = ("user", "photo")
