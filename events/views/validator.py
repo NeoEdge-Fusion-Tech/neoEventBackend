@@ -86,7 +86,7 @@ class ValidatorEventListView(APIView):
         if not getattr(request.user, 'is_validator', False):
             return Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
-        events = Event.objects.filter(status__in=["PUBLISHED", "ACTIVE"])
+        events = Event.objects.filter(status__in=["PUBLISHED", "ACTIVE"], is_archived=False)
         
         data = []
         for e in events:
