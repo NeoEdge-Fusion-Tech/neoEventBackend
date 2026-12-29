@@ -761,3 +761,29 @@ class TestPhotoMatchingPipelineAndBiometricPrivacy:
         assert force_resp.status_code == 200
         assert force_resp.data["action"] == "deleted"
         assert not Event.objects.filter(id=live_ev.id).exists()
+
+    def test_live_photo_wall_public_and_private_token_access(self):
+        owner = _make_user("wall_owner", "wall_owner@example.com", role=User.Role.OWNER)
+        pub_ev = _make_event(owner, title="Public Live Wall Fest", is_public_gallery_enabled=True)
+        Photo.objects.create(event=pub_ev, uploader=owner, media_file="events/live1.jpg", is_public=True)
+
+        priv_ev = _make_event(owner, title="Private Live Wall Gala", is_public_gallery_enabled=True)
+        priv_ev.is_public = False
+        priv_ev.save(update_fields=["is_public"])
+        Photo.objects.create(event=priv_ev, uploader=owner, media_file="events/priv1.jpg", is_public=True)
+
+        anon = APIClient()
+
+        # Public event live wall works anonymously and returns QR data URI + photos + stats
+        pub_resp = anon.get(f"/api/photos/events/{pub_ev.id}/live-wall/")
+        assert pub_resp.status_code == 200
+        assert pub_resp.data["stats"]["total_photos"] == 1
+        assert len(pub_resp.data["photos"]) == 1
+        assert pub_resp.data["event"]["qr_code_data_uri"].startswith("data:image/png;base64,")
+
+        # Private event live wall returns 404 without token, 200 with valid ?token=
+        assert anon.get(f"/api/photos/events/{priv_ev.id}/live-wall/").status_code == 404
+        priv_resp = anon.get(f"/api/photos/events/{priv_ev.id}/live-wall/?token={priv_ev.share_token}")
+        assert priv_resp.status_code == 200
+        assert priv_resp.data["event"]["title"] == "Private Live Wall Gala"
+        assert len(priv_resp.data["photos"]) == 1

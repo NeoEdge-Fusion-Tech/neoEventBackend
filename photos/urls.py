@@ -28,6 +28,7 @@ from .views import (
     PersonalGalleryZipView,
     UserPhotoCountView,
     MyPhotoAlbumsView,
+    LivePhotoWallView,
     PhotographerPhotoListView,
     NotifyAttendeesView,
     GeneratePresignedUrlView,
@@ -83,6 +84,12 @@ urlpatterns = [
         "events/<uuid:event_id>/owner-gallery/",
         EventOwnerGalleryView.as_view(),
         name="event-owner-gallery",
+    ),
+
+    path(
+        "events/<uuid:event_id>/live-wall/",
+        LivePhotoWallView.as_view(),
+        name="event-live-wall",
     ),
 
     path(
