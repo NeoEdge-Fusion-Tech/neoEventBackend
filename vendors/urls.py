@@ -7,12 +7,14 @@ from .views import (
     VendorGalleryEventDetailView,
     VendorGalleryListCreateView,
     VendorGalleryDetailView,
-    VendorPublicProfileView
+    VendorPublicProfileView,
+    VendorMarketplaceListView,
 )
 
 app_name = 'vendors'
 
 urlpatterns = [
+    path('marketplace/', VendorMarketplaceListView.as_view(), name='vendor-marketplace'),
     path('business/', VendorBusinessDetailView.as_view(), name='business-detail'),
     path('categories/', VendorGalleryCategoryListCreateView.as_view(), name='category-list-create'),
     path('categories/<uuid:pk>/', VendorGalleryCategoryDetailView.as_view(), name='category-detail'),

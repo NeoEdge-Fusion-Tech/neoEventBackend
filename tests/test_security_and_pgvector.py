@@ -787,3 +787,41 @@ class TestPhotoMatchingPipelineAndBiometricPrivacy:
         assert priv_resp.status_code == 200
         assert priv_resp.data["event"]["title"] == "Private Live Wall Gala"
         assert len(priv_resp.data["photos"]) == 1
+
+    def test_vendor_marketplace_search_filter_and_rating_sort(self):
+        from accounts.models.profiles import VendorProfile
+        from vendors.models import VendorBusiness
+        from events.models.vendor import VendorRating
+
+        owner = _make_user("mp_owner", "mp_owner@example.com", role=User.Role.OWNER)
+        att = _make_user("mp_att", "mp_att@example.com", role=User.Role.ATTENDEE)
+        event = _make_event(owner, title="Marketplace Test Gala")
+
+        v1 = _make_user("mp_photo", "mp_photo@example.com", role=User.Role.VENDOR)
+        VendorProfile.objects.create(user=v1, subtype="PHOTOGRAPHER", service_title="Wedding Portraits", years_of_experience=6, base_rate=Decimal("150000.00"))
+        VendorBusiness.objects.create(user=v1, business_name="Luxe Lens Studio", address="12 VI Rd", city="Lagos", state_or_county="Lagos", country="Nigeria", email=v1.email, is_registered=True)
+        VendorRating.objects.create(vendor=v1, event=event, attendee=att, rating=5, review="Amazing shots!")
+
+        v2 = _make_user("mp_dj", "mp_dj@example.com", role=User.Role.VENDOR)
+        VendorProfile.objects.create(user=v2, subtype="DJ", service_title="Afrobeats Live", years_of_experience=3, base_rate=Decimal("80000.00"))
+        VendorBusiness.objects.create(user=v2, business_name="Pulse DJ Crew", address="4 Wuse II", city="Abuja", state_or_county="FCT", country="Nigeria", email=v2.email)
+
+        anon = APIClient()
+
+        # Default top_rated returns Luxe Lens first
+        all_resp = anon.get("/api/vendors/marketplace/")
+        assert all_resp.status_code == 200
+        assert all_resp.data["count"] >= 2
+        names = [r["business_name"] for r in all_resp.data["results"]]
+        assert names.index("Luxe Lens Studio") < names.index("Pulse DJ Crew")
+        assert "PHOTOGRAPHER" in all_resp.data["facets"]["subtypes"]
+
+        # Filter by subtype=DJ
+        dj_resp = anon.get("/api/vendors/marketplace/?subtype=DJ")
+        assert dj_resp.status_code == 200
+        assert [r["business_name"] for r in dj_resp.data["results"]] == ["Pulse DJ Crew"]
+
+        # Filter by location=Lagos & min_rating=4.5
+        lagos_resp = anon.get("/api/vendors/marketplace/?location=Lagos&min_rating=4.5")
+        assert lagos_resp.status_code == 200
+        assert [r["business_name"] for r in lagos_resp.data["results"]] == ["Luxe Lens Studio"]
