@@ -13,6 +13,7 @@ from .views import (
     AssignedEventListView,
     EventTriggerClassificationView,
     EventRegenerateShareLinkView,
+    EventAnalyticsView,
     DuplicateEventView,
     BroadcastMessageCreateView,
     BroadcastMessageListView,
@@ -54,6 +55,7 @@ urlpatterns = [
     path("events/<uuid:id>/duplicate/", DuplicateEventView.as_view(), name="event-duplicate",),
     path("events/<uuid:id>/trigger-classification/", EventTriggerClassificationView.as_view(), name="event-trigger-classification",),
     path("events/<uuid:id>/regenerate-share-link/", EventRegenerateShareLinkView.as_view(), name="event-regenerate-share-link",),
+    path("events/<uuid:id>/analytics/", EventAnalyticsView.as_view(), name="event-analytics",),
     path("events/<uuid:id>/broadcasts/", BroadcastMessageListView.as_view(), name="event-broadcasts-list",),
     path("events/<uuid:id>/broadcasts/send/", BroadcastMessageCreateView.as_view(), name="event-broadcast-send",),
 

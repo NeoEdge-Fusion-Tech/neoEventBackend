@@ -293,3 +293,191 @@ class EventRegenerateShareLinkView(APIView):
         event.share_token = uuid.uuid4()
         event.save(update_fields=["share_token"])
         return Response({"share_token": str(event.share_token)})
+
+
+@extend_schema(
+    tags=["Event Management"],
+    summary="Smart Organizer Analytics & AI Match Pulse",
+    description=(
+        "Returns real-time event analytics including registration funnel, check-in rate, revenue, "
+        "AI photo match coverage, daily signup velocity, ticket tier breakdown, and photographer leaderboard."
+    ),
+)
+class EventAnalyticsView(APIView):
+    permission_classes = [IsAuthenticated, IsEventOwnerRole]
+
+    def get(self, request, id):
+        from django.db.models import Avg, Count, Q, Sum
+        from django.db.models.functions import TruncDate
+        from tickets.models import EventRegistration, TicketType
+        from payments.models import PaymentTransaction
+        from photos.models.photo import Photo, PhotoFace, UserPhoto
+
+        event = generics.get_object_or_404(Event, id=id)
+        self.check_object_permissions(request, event)
+
+        # 1. Registration & Check-in Funnel
+        regs_qs = EventRegistration.objects.filter(event=event).exclude(
+            status=EventRegistration.Status.CANCELLED
+        )
+        total_registered = regs_qs.count()
+        confirmed_count = regs_qs.filter(
+            status__in=[EventRegistration.Status.CONFIRMED, EventRegistration.Status.CHECKED_IN]
+        ).count()
+        checked_in_count = regs_qs.filter(checked_in=True).count()
+        check_in_rate_pct = round((checked_in_count / total_registered * 100), 1) if total_registered else 0.0
+
+        capacity = event.max_participants or 0
+        capacity_fill_pct = round((total_registered / capacity * 100), 1) if capacity else 0.0
+
+        tx_revenue = (
+            PaymentTransaction.objects.filter(
+                registration__event=event,
+                status=PaymentTransaction.Status.SUCCESS,
+            )
+            .aggregate(total=Sum("amount"))
+            .get("total")
+        )
+        if tx_revenue is not None:
+            total_revenue = float(tx_revenue)
+        else:
+            reg_rev = (
+                regs_qs.filter(
+                    status__in=[EventRegistration.Status.CONFIRMED, EventRegistration.Status.CHECKED_IN]
+                )
+                .aggregate(total=Sum("final_amount_paid"))
+                .get("total")
+                or 0
+            )
+            total_revenue = float(reg_rev)
+
+        # 2. AI Match Pulse
+        ai_consented_count = regs_qs.filter(ai_consent=True).count()
+        ai_consent_rate_pct = round((ai_consented_count / total_registered * 100), 1) if total_registered else 0.0
+
+        photos_qs = Photo.objects.filter(event=event)
+        total_photos = photos_qs.count()
+        status_rows = photos_qs.values("ai_status").annotate(count=Count("id"))
+        status_map = {r["ai_status"]: r["count"] for r in status_rows}
+
+        total_faces_detected = PhotoFace.objects.filter(photo__event=event).count()
+        user_photos_qs = UserPhoto.objects.filter(event=event)
+        matched_attendees_count = user_photos_qs.values("user_id").distinct().count()
+        notified_attendees_count = (
+            user_photos_qs.filter(notified_at__isnull=False).values("user_id").distinct().count()
+        )
+        avg_conf = user_photos_qs.aggregate(avg=Avg("confidence_score")).get("avg")
+        avg_match_confidence_pct = round(float(avg_conf) * 100, 1) if avg_conf else 0.0
+        ai_match_coverage_pct = (
+            round((matched_attendees_count / ai_consented_count * 100), 1)
+            if ai_consented_count
+            else 0.0
+        )
+
+        # 3. Registrations Over Time (daily velocity)
+        daily_rows = (
+            regs_qs.annotate(day=TruncDate("registered_at"))
+            .values("day")
+            .annotate(count=Count("id"), revenue=Sum("final_amount_paid"))
+            .order_by("day")
+        )
+        registrations_over_time = [
+            {
+                "date": str(r["day"]),
+                "count": r["count"],
+                "revenue": float(r["revenue"] or 0),
+            }
+            for r in daily_rows
+            if r["day"] is not None
+        ]
+
+        # 4. Ticket Tier Breakdown
+        tiers = []
+        for tt in TicketType.objects.filter(event=event).order_by("price", "name"):
+            sold = regs_qs.filter(ticket_type=tt).count()
+            qty = tt.quantity or 0
+            tier_rev = float(
+                regs_qs.filter(ticket_type=tt).aggregate(total=Sum("final_amount_paid")).get("total")
+                or (sold * float(tt.price or 0))
+            )
+            tiers.append(
+                {
+                    "id": str(tt.id),
+                    "name": tt.name,
+                    "price": float(tt.price or 0),
+                    "sold": sold,
+                    "capacity": qty,
+                    "fill_pct": round((sold / qty * 100), 1) if qty else 0.0,
+                    "revenue": tier_rev,
+                }
+            )
+
+        # 5. Photographer / Uploader Leaderboard
+        uploader_rows = (
+            photos_qs.values(
+                "uploader_id",
+                "uploader__first_name",
+                "uploader__last_name",
+                "uploader__username",
+                "uploader__email",
+            )
+            .annotate(
+                photos_uploaded=Count("id", distinct=True),
+                faces_detected=Count("faces", distinct=True),
+                attendees_matched=Count("mapped_users__user_id", distinct=True),
+                total_matches=Count("mapped_users", distinct=True),
+            )
+            .order_by("-photos_uploaded", "-attendees_matched")
+        )
+        photographer_leaderboard = [
+            {
+                "id": str(r["uploader_id"]),
+                "full_name": (
+                    f"{r['uploader__first_name'] or ''} {r['uploader__last_name'] or ''}".strip()
+                    or r["uploader__username"]
+                ),
+                "email": r["uploader__email"],
+                "photos_uploaded": r["photos_uploaded"],
+                "faces_detected": r["faces_detected"],
+                "attendees_matched": r["attendees_matched"],
+                "total_matches": r["total_matches"],
+            }
+            for r in uploader_rows
+        ]
+
+        return Response(
+            {
+                "event_id": str(event.id),
+                "event_title": event.title,
+                "currency": event.currency or "USD",
+                "overview": {
+                    "total_registered": total_registered,
+                    "confirmed_count": confirmed_count,
+                    "checked_in_count": checked_in_count,
+                    "check_in_rate_pct": check_in_rate_pct,
+                    "capacity": capacity,
+                    "capacity_fill_pct": capacity_fill_pct,
+                    "total_revenue": total_revenue,
+                },
+                "ai_pulse": {
+                    "ai_consented_count": ai_consented_count,
+                    "ai_consent_rate_pct": ai_consent_rate_pct,
+                    "matched_attendees_count": matched_attendees_count,
+                    "notified_attendees_count": notified_attendees_count,
+                    "ai_match_coverage_pct": ai_match_coverage_pct,
+                    "total_photos": total_photos,
+                    "total_faces_detected": total_faces_detected,
+                    "avg_match_confidence_pct": avg_match_confidence_pct,
+                    "photo_status_breakdown": {
+                        "MAPPED_TO_USERS": status_map.get("MAPPED_TO_USERS", 0),
+                        "FACES_DETECTED": status_map.get("FACES_DETECTED", 0),
+                        "NO_FACES": status_map.get("NO_FACES", 0),
+                        "PENDING": status_map.get("PENDING", 0),
+                        "FAILED": status_map.get("FAILED", 0),
+                    },
+                },
+                "registrations_over_time": registrations_over_time,
+                "ticket_tiers": tiers,
+                "photographer_leaderboard": photographer_leaderboard,
+            }
+        )

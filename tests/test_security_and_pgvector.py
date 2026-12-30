@@ -825,3 +825,59 @@ class TestPhotoMatchingPipelineAndBiometricPrivacy:
         lagos_resp = anon.get("/api/vendors/marketplace/?location=Lagos&min_rating=4.5")
         assert lagos_resp.status_code == 200
         assert [r["business_name"] for r in lagos_resp.data["results"]] == ["Luxe Lens Studio"]
+
+    def test_organizer_event_analytics_and_ai_match_pulse(self):
+        owner = _make_user("an_owner", "an_owner@example.com", role=User.Role.OWNER)
+        other_owner = _make_user("an_other", "an_other@example.com", role=User.Role.OWNER)
+        att1 = _make_user("an_att1", "an_att1@example.com", role=User.Role.ATTENDEE)
+        att2 = _make_user("an_att2", "an_att2@example.com", role=User.Role.ATTENDEE)
+        photographer = _make_user("an_photo", "an_photo@example.com", role=User.Role.VENDOR)
+
+        event = _make_event(owner, title="Enterprise Analytics Summit")
+        ticket = TicketType.objects.create(event=event, name="VIP Pass", price=Decimal("10000.00"), quantity=50)
+        p1 = AttendeeProfile.objects.create(user=att1, email=att1.email, full_name="Alice One")
+        p2 = AttendeeProfile.objects.create(user=att2, email=att2.email, full_name="Bob Two")
+
+        EventRegistration.objects.create(
+            event=event, ticket_type=ticket, attendee=p1, attendee_email=att1.email,
+            status=EventRegistration.Status.CHECKED_IN, checked_in=True, ai_consent=True,
+            final_amount_paid=Decimal("10000.00"),
+        )
+        EventRegistration.objects.create(
+            event=event, ticket_type=ticket, attendee=p2, attendee_email=att2.email,
+            status=EventRegistration.Status.CONFIRMED, checked_in=False, ai_consent=True,
+            final_amount_paid=Decimal("10000.00"),
+        )
+
+        photo = Photo.objects.create(
+            event=event, uploader=photographer, media_file="events/an1.jpg",
+            ai_status=Photo.AIProcessingStatus.MAPPED_TO_USERS,
+        )
+        PhotoFace.objects.create(photo=photo, face_embedding=[0.05] * 512, confidence=0.9)
+        UserPhoto.objects.create(
+            user=att1, photo=photo, event=event, confidence_score=0.80, source="AI",
+            notified_at=timezone.now(),
+        )
+
+        # Other owner is blocked (403)
+        other_client = APIClient()
+        other_client.force_authenticate(user=other_owner)
+        assert other_client.get(f"/api/events/{event.id}/analytics/").status_code == 403
+
+        # Event owner gets full analytics + AI Match Pulse
+        owner_client = APIClient()
+        owner_client.force_authenticate(user=owner)
+        resp = owner_client.get(f"/api/events/{event.id}/analytics/")
+        assert resp.status_code == 200
+        assert resp.data["overview"]["total_registered"] == 2
+        assert resp.data["overview"]["checked_in_count"] == 1
+        assert resp.data["overview"]["check_in_rate_pct"] == 50.0
+        assert resp.data["overview"]["total_revenue"] == 20000.0
+        assert resp.data["ai_pulse"]["ai_consented_count"] == 2
+        assert resp.data["ai_pulse"]["matched_attendees_count"] == 1
+        assert resp.data["ai_pulse"]["notified_attendees_count"] == 1
+        assert resp.data["ai_pulse"]["ai_match_coverage_pct"] == 50.0
+        assert resp.data["ai_pulse"]["avg_match_confidence_pct"] == 80.0
+        assert len(resp.data["photographer_leaderboard"]) == 1
+        assert resp.data["photographer_leaderboard"][0]["photos_uploaded"] == 1
+        assert resp.data["photographer_leaderboard"][0]["attendees_matched"] == 1
