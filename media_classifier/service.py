@@ -48,7 +48,8 @@ def get_face_app() -> FaceAnalysis:
     if _face_app is None:
         with _face_app_lock:
             if _face_app is None:
-                app = FaceAnalysis(name="buffalo_s")
+                model_name = os.getenv("INSIGHTFACE_MODEL_NAME", "buffalo_l")
+                app = FaceAnalysis(name=model_name)
                 ctx_id = int(os.getenv("INSIGHTFACE_CTX_ID", "0"))
                 try:
                     app.prepare(ctx_id=ctx_id, det_size=(640, 640))
@@ -106,8 +107,15 @@ def read_image_from_disk(file_path: str):
     return img
 
 
+def _encode_url_path(url: str) -> str:
+    """Percent-encode spaces and non-ASCII characters in the URL path without double-encoding."""
+    parsed = urllib.parse.urlsplit(url)
+    encoded_path = urllib.parse.quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, encoded_path, parsed.query, parsed.fragment))
+
+
 def read_image_from_url(image_url: str):
-    fetch_url = _rewrite_local_s3_url(image_url)
+    fetch_url = _encode_url_path(_rewrite_local_s3_url(image_url))
     _validate_remote_url(fetch_url)
     try:
         req = urllib.request.Request(fetch_url, headers={"User-Agent": "NeoEvent-AI/1.0"})
@@ -163,11 +171,153 @@ def _parse_uuids(raw_ids: list | None) -> list[uuid.UUID]:
     return parsed
 
 
+def _upsert_biometric_record(
+    db,
+    email: str,
+    user_uuid: uuid.UUID | None,
+    status_val: str,
+    status_message: str,
+    embedding=None,
+    clear_encoding: bool = False,
+):
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    existing_identity = db.execute(
+        select(BiometricIdentityModel).where(BiometricIdentityModel.email == email)
+    ).scalar_one_or_none()
+
+    if existing_identity:
+        values_to_update = {
+            "status": status_val,
+            "status_message": status_message,
+            "last_updated": now_utc,
+        }
+        if embedding is not None:
+            values_to_update["face_encoding"] = embedding
+        elif clear_encoding:
+            values_to_update["face_encoding"] = None
+        if user_uuid:
+            values_to_update["user_id"] = user_uuid
+        db.execute(
+            update(BiometricIdentityModel)
+            .where(BiometricIdentityModel.email == email)
+            .values(**values_to_update)
+        )
+    else:
+        db.add(
+            BiometricIdentityModel(
+                email=email,
+                user_id=user_uuid,
+                face_encoding=embedding if not clear_encoding else None,
+                status=status_val,
+                status_message=status_message,
+                last_updated=now_utc,
+            )
+        )
+
+
+def match_user_against_existing_event_photos(user_id: str, event_ids: list[str], db) -> int:
+    """
+    Retroactively matches a single consented user's BiometricIdentity against already-extracted
+    PhotoFace embeddings for the given event_ids.
+    """
+    if not user_id or not event_ids:
+        return 0
+
+    user_uuid = uuid.UUID(str(user_id))
+    event_uuids = _parse_uuids(event_ids)
+    if not event_uuids:
+        return 0
+
+    identity = db.execute(
+        select(BiometricIdentityModel)
+        .where(BiometricIdentityModel.user_id == user_uuid)
+        .where(BiometricIdentityModel.face_encoding.isnot(None))
+    ).scalar_one_or_none()
+
+    if not identity or identity.face_encoding is None:
+        logger.info("No active face encoding for user %s; skipping retroactive match.", user_id)
+        return 0
+
+    threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.6"))
+    distance_expr = PhotoFaceModel.face_embedding.cosine_distance(identity.face_encoding)
+
+    rows = db.execute(
+        select(
+            PhotoFaceModel.photo_id,
+            PhotoModel.event_id,
+            distance_expr.label("distance"),
+        )
+        .join(PhotoModel, PhotoFaceModel.photo_id == PhotoModel.id)
+        .where(PhotoModel.event_id.in_(event_uuids))
+        .where(PhotoFaceModel.face_embedding.isnot(None))
+        .where(distance_expr < threshold)
+        .order_by(distance_expr)
+    ).all()
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    matched_photo_ids: set[uuid.UUID] = set()
+    created_count = 0
+
+    for photo_uuid, event_uuid, distance in rows:
+        if photo_uuid in matched_photo_ids:
+            continue
+        matched_photo_ids.add(photo_uuid)
+
+        existing = db.execute(
+            select(UserPhotoModel)
+            .where(UserPhotoModel.user_id == user_uuid)
+            .where(UserPhotoModel.photo_id == photo_uuid)
+        ).scalar_one_or_none()
+
+        if not existing:
+            similarity_score = round(max(0.0, min(1.0, 1.0 - float(distance))), 4)
+            db.add(
+                UserPhotoModel(
+                    id=uuid.uuid4(),
+                    user_id=user_uuid,
+                    photo_id=photo_uuid,
+                    event_id=event_uuid,
+                    confidence_score=similarity_score,
+                    source="AI",
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                )
+            )
+            created_count += 1
+
+    if matched_photo_ids:
+        db.execute(
+            update(PhotoModel)
+            .where(PhotoModel.id.in_(list(matched_photo_ids)))
+            .values(ai_status="MAPPED_TO_USERS")
+        )
+
+    db.commit()
+    logger.info(
+        "Retroactive match for user %s across %d event(s): %d new photo(s) mapped.",
+        user_id,
+        len(event_uuids),
+        created_count,
+    )
+    return created_count
+
+
 def process_reference_image(email: str, image_url: str, db, user_id: str = None):
     """
-    Extracts 512D embedding from a user's reference selfie and updates BiometricIdentity.
+    Extracts 512D embedding from a user's reference selfie, updates BiometricIdentity status,
+    and retroactively matches against existing photos of events where the user has ai_consent=True.
     """
+    user_uuid = None
     try:
+        if not user_id:
+            row = db.execute(
+                text("SELECT id FROM accounts_user WHERE email = :email LIMIT 1"),
+                {"email": email},
+            ).fetchone()
+            if row:
+                user_id = str(row[0])
+        user_uuid = uuid.UUID(str(user_id)) if user_id else None
+
         if _is_remote_url(image_url):
             img = read_image_from_url(image_url)
         else:
@@ -177,47 +327,62 @@ def process_reference_image(email: str, image_url: str, db, user_id: str = None)
         faces = get_face_app().get(img)
         if len(faces) == 0:
             logger.info("No face detected in reference image for %s", email)
+            _upsert_biometric_record(
+                db,
+                email=email,
+                user_uuid=user_uuid,
+                status_val="NO_FACE",
+                status_message="No clear face detected. Please upload a well-lit, front-facing selfie.",
+                clear_encoding=True,
+            )
+            db.commit()
             return
 
         embedding = faces[0].embedding
 
-        if not user_id:
-            row = db.execute(
-                text("SELECT id FROM accounts_user WHERE email = :email LIMIT 1"),
-                {"email": email},
-            ).fetchone()
-            if row:
-                user_id = str(row[0])
-
-        user_uuid = uuid.UUID(str(user_id)) if user_id else None
-
-        existing_identity = db.execute(
-            select(BiometricIdentityModel).where(BiometricIdentityModel.email == email)
-        ).scalar_one_or_none()
-
-        if existing_identity:
-            values_to_update = {"face_encoding": embedding}
-            if user_uuid:
-                values_to_update["user_id"] = user_uuid
-            db.execute(
-                update(BiometricIdentityModel)
-                .where(BiometricIdentityModel.email == email)
-                .values(**values_to_update)
-            )
-        else:
-            db.add(
-                BiometricIdentityModel(
-                    email=email,
-                    user_id=user_uuid,
-                    face_encoding=embedding,
-                )
-            )
+        _upsert_biometric_record(
+            db,
+            email=email,
+            user_uuid=user_uuid,
+            status_val="READY",
+            status_message="Face profile active and ready for event photo matching.",
+            embedding=embedding,
+        )
         db.commit()
         logger.info("Successfully updated biometric encoding for %s", email)
+
+        # Retroactively match against already-uploaded photos of consented events
+        if user_uuid:
+            consented_rows = db.execute(
+                text(
+                    """
+                    SELECT DISTINCT er.event_id
+                    FROM tickets_eventregistration er
+                    INNER JOIN accounts_attendeeprofile ap ON er.attendee_id = ap.id
+                    WHERE ap.user_id = :user_id
+                      AND er.ai_consent = TRUE
+                    """
+                ),
+                {"user_id": str(user_uuid)},
+            ).fetchall()
+            consented_event_ids = [str(r[0]) for r in consented_rows if r[0]]
+            if consented_event_ids:
+                match_user_against_existing_event_photos(str(user_uuid), consented_event_ids, db)
 
     except Exception as e:
         logger.exception("Error processing reference image for %s: %s", email, e)
         db.rollback()
+        try:
+            _upsert_biometric_record(
+                db,
+                email=email,
+                user_uuid=user_uuid,
+                status_val="FAILED",
+                status_message="Could not process reference photo. Please try a different image.",
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
 
 
 def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, consented_user_ids: list = None):
@@ -244,7 +409,7 @@ def process_and_map_photo(photo_id: str, media_url: str, event_id: str, db, cons
         db.execute(delete(PhotoFaceModel).where(PhotoFaceModel.photo_id == photo_uuid))
 
         consented_uuids = _parse_uuids(consented_user_ids)
-        threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.4"))
+        threshold = float(os.getenv("FACE_MATCH_COSINE_THRESHOLD", "0.6"))
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         mapped_any = False
 

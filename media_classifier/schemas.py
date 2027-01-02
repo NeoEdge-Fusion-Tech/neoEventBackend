@@ -14,4 +14,9 @@ class ProcessReferenceRequest(BaseModel):
     email: str
     image_url: str
     user_id: Optional[str] = None
+
+
+class MatchUserEventRequest(BaseModel):
+    user_id: str
+    event_id: str
     

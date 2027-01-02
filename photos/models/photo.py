@@ -29,9 +29,9 @@ class Photo(UUIDPkField):
         related_name="uploaded_event_photos",
     )
 
-    media_file = models.ImageField(upload_to=event_gallery_upload_path)
-    raw_media_file = models.ImageField(upload_to=event_gallery_upload_path, null=True, blank=True)
-    thumbnail_url = models.URLField(blank=True, null=True)
+    media_file = models.ImageField(upload_to=event_gallery_upload_path, max_length=500)
+    raw_media_file = models.ImageField(upload_to=event_gallery_upload_path, max_length=500, null=True, blank=True)
+    thumbnail_url = models.URLField(max_length=500, blank=True, null=True)
 
     caption = models.CharField(max_length=255, blank=True)
     is_public = models.BooleanField(default=True)
@@ -91,6 +91,7 @@ class UserPhoto(UUIDPkField):
     )
     confidence_score = models.FloatField(default=0.0)
     source = models.CharField(max_length=50, default='AI')
+    notified_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         unique_together = ("user", "photo")

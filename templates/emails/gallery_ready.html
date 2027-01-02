@@ -20,9 +20,12 @@
 </div>
 
 <p style="color: #CBD5E1;">Your personalized, private gallery is now ready to view and download.</p>
+{% if is_guest_claim %}
+<p style="color: #94A3B8; font-size: 14px;">Since you registered as a guest, clicking the button below will let you set a password and verify your email to unlock your private gallery.</p>
+{% endif %}
 
 <div class="button-container" style="text-align: center; margin: 40px 0;">
-    <a href="{{ gallery_url }}" style="background: #FFB173; color: #080C14; padding: 16px 32px; text-decoration: none; border-radius: 12px; font-weight: 800; font-size: 16px; display: inline-block;">View My Photos</a>
+    <a href="{{ gallery_url }}" style="background: #FFB173; color: #080C14; padding: 16px 32px; text-decoration: none; border-radius: 12px; font-weight: 800; font-size: 16px; display: inline-block;">{% if is_guest_claim %}Claim Account &amp; View Photos{% else %}View My Photos{% endif %}</a>
 </div>
 
 <p style="color: #CBD5E1;">If the button above doesn't work, you can copy and paste this link into your browser:</p>

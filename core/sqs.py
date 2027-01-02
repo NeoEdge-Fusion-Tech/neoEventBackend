@@ -2,15 +2,13 @@ import json
 import logging
 import boto3
 from django.conf import settings
+from django.db import transaction
 
 logger = logging.getLogger(__name__)
 
-def dispatch_task(task_name: str, payload: dict):
-    """
-    Universal task dispatcher.
-    If USE_SQS is True, pushes the task and payload to Amazon SQS.
-    If False, imports and runs the Celery task locally using `.delay()`.
-    """
+
+def _execute_dispatch(task_name: str, payload: dict):
+    """Internal helper that actually sends the task to SQS or local Celery."""
     if getattr(settings, 'USE_SQS', False):
         try:
             client_kwargs = {
@@ -67,6 +65,26 @@ def dispatch_task(task_name: str, payload: dict):
             )
             return True
 
+        elif task_name == "match_user_event_photos":
+            from accounts.tasks import match_user_event_photos
+            match_user_event_photos.delay(
+                payload.get("user_id"),
+                payload.get("event_id"),
+            )
+            return True
+
         else:
             logger.error(f"Unknown Celery task: {task_name}")
             return False
+
+
+def dispatch_task(task_name: str, payload: dict):
+    """
+    Universal task dispatcher.
+    Defers dispatch via transaction.on_commit() when inside an active atomic block
+    so background workers never race against uncommitted rows (e.g., newly created Users).
+    """
+    if transaction.get_connection().in_atomic_block:
+        transaction.on_commit(lambda: _execute_dispatch(task_name, payload))
+        return True
+    return _execute_dispatch(task_name, payload)

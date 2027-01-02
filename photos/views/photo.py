@@ -308,7 +308,21 @@ class PersonalGalleryZipView(APIView):
 
                 try:
                     if raw_name.startswith(("http://", "https://")):
-                        with urllib.request.urlopen(raw_name, timeout=15) as resp:
+                        from urllib.parse import quote, urlsplit, urlunsplit
+
+                        fetch_url = raw_name
+                        public_ep = (getattr(settings, "AWS_S3_PUBLIC_ENDPOINT_URL", None) or "").rstrip("/")
+                        internal_ep = (getattr(settings, "AWS_S3_ENDPOINT_URL", None) or "").rstrip("/")
+                        if public_ep and internal_ep and (
+                            fetch_url.startswith(public_ep + "/") or fetch_url == public_ep
+                        ):
+                            fetch_url = internal_ep + fetch_url[len(public_ep):]
+
+                        parsed = urlsplit(fetch_url)
+                        encoded_path = quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+                        fetch_url = urlunsplit((parsed.scheme, parsed.netloc, encoded_path, parsed.query, parsed.fragment))
+
+                        with urllib.request.urlopen(fetch_url, timeout=15) as resp:
                             file_bytes = resp.read()
                     else:
                         with file_field.open('rb') as f:
@@ -346,6 +360,188 @@ class UserPhotoCountView(APIView):
         from ..models import UserPhoto
         count = UserPhoto.objects.filter(user=request.user).count()
         return Response({"count": count})
+
+
+@extend_schema(
+    tags=["Photos"],
+    summary="List attendee AI-matched photo albums grouped by event",
+    description="Returns the authenticated user's AI-matched photos grouped per event with up to 4 preview thumbnails each.",
+)
+class MyPhotoAlbumsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from ..models import UserPhoto
+
+        qs = (
+            UserPhoto.objects.filter(user=request.user)
+            .select_related("event", "photo")
+            .order_by("-created_at")
+        )
+
+        albums = {}
+        for up in qs:
+            ev = up.event
+            ev_id = str(ev.id)
+            if ev_id not in albums:
+                albums[ev_id] = {
+                    "event_id": ev_id,
+                    "event_title": ev.title,
+                    "event_start_date": ev.start_date,
+                    "event_end_date": ev.end_date,
+                    "venue_name": ev.venue_name or "",
+                    "photo_count": 0,
+                    "preview_photos": [],
+                }
+            album = albums[ev_id]
+            album["photo_count"] += 1
+            if len(album["preview_photos"]) < 4 and up.photo:
+                file_field = up.photo.raw_media_file or up.photo.media_file
+                url = ""
+                if file_field:
+                    try:
+                        url = file_field.url
+                    except Exception:
+                        url = str(file_field)
+                if url and not url.startswith(("http://", "https://")):
+                    url = request.build_absolute_uri(url)
+                album["preview_photos"].append(
+                    {
+                        "id": str(up.photo.id),
+                        "url": url,
+                        "confidence_score": up.confidence_score,
+                    }
+                )
+
+        return Response(list(albums.values()))
+
+
+@extend_schema(
+    tags=["Photos"],
+    summary="Live Event Photo Wall & Venue QR Kiosk feed",
+    description=(
+        "Returns live event photos, AI matching stats, and a scannable QR code for venue display screens. "
+        "Private events or disabled public galleries require owner auth or ?token=<share_token>."
+    ),
+)
+class LivePhotoWallView(APIView):
+    permission_classes = []  # AllowAny so venue TVs/projectors can display public or token-authorized walls
+
+    def get(self, request, event_id):
+        import base64
+        from django.shortcuts import get_object_or_404
+        from rest_framework.exceptions import NotFound
+        from ..models import PhotoFace, UserPhoto
+
+        event = get_object_or_404(Event, id=event_id, is_archived=False)
+        user = request.user
+        is_owner_or_admin = bool(
+            user
+            and user.is_authenticated
+            and (event.owner_id == user.id or getattr(user, "role", None) == "ADMIN")
+        )
+        token = request.query_params.get("token") or request.query_params.get("invite")
+        has_valid_token = event.has_valid_invite(token)
+
+        if (not event.is_public or not event.is_public_gallery_enabled) and not is_owner_or_admin and not has_valid_token:
+            raise NotFound("Live photo wall not available for this event.")
+
+        try:
+            limit = min(max(int(request.query_params.get("limit", 40)), 1), 60)
+        except (TypeError, ValueError):
+            limit = 40
+
+        photos_qs = (
+            Photo.objects.filter(event=event, is_public=True)
+            .select_related("uploader")
+            .order_by("-created_at")[:limit]
+        )
+
+        photo_items = []
+        for p in photos_qs:
+            file_field = p.raw_media_file or p.media_file
+            url = ""
+            if file_field:
+                try:
+                    url = file_field.url
+                except Exception:
+                    url = str(file_field)
+            if url and not url.startswith(("http://", "https://")):
+                url = request.build_absolute_uri(url)
+            uploader_name = (
+                f"{p.uploader.first_name} {p.uploader.last_name}".strip()
+                if p.uploader
+                else ""
+            ) or (p.uploader.username if p.uploader else "Event Photographer")
+            photo_items.append(
+                {
+                    "id": str(p.id),
+                    "url": url,
+                    "caption": p.caption or "",
+                    "uploader_name": uploader_name,
+                    "ai_status": p.ai_status,
+                    "created_at": p.created_at,
+                }
+            )
+
+        frontend_url = getattr(settings, "FRONTEND_URL", "http://localhost:5173").rstrip("/")
+        if not event.is_public:
+            kiosk_url = f"{frontend_url}/register/{event.id}?invite={event.share_token}"
+        else:
+            kiosk_url = f"{frontend_url}/register/{event.id}"
+
+        qr_data_uri = ""
+        try:
+            import qrcode
+            from io import BytesIO
+
+            qr = qrcode.QRCode(
+                version=1,
+                error_correction=qrcode.constants.ERROR_CORRECT_M,
+                box_size=8,
+                border=2,
+            )
+            qr.add_data(kiosk_url)
+            qr.make(fit=True)
+            qr_img = qr.make_image(fill_color="#080C14", back_color="#FFFFFF")
+            buf = BytesIO()
+            qr_img.save(buf, format="PNG")
+            qr_data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as exc:
+            logger.warning("Failed to generate live wall QR code: %s", exc)
+
+        banner_url = ""
+        if event.banner_image:
+            try:
+                banner_url = event.banner_image.url
+            except Exception:
+                banner_url = str(event.banner_image)
+            if banner_url and not banner_url.startswith(("http://", "https://")):
+                banner_url = request.build_absolute_uri(banner_url)
+
+        return Response(
+            {
+                "event": {
+                    "id": str(event.id),
+                    "title": event.title,
+                    "venue_name": event.venue_name or "",
+                    "start_date": event.start_date,
+                    "end_date": event.end_date,
+                    "banner_image": banner_url,
+                    "is_public": event.is_public,
+                    "kiosk_url": kiosk_url,
+                    "qr_code_data_uri": qr_data_uri,
+                },
+                "stats": {
+                    "total_photos": Photo.objects.filter(event=event, is_public=True).count(),
+                    "matched_attendees_count": (
+                        UserPhoto.objects.filter(event=event).values("user_id").distinct().count()
+                    ),
+                    "total_faces_detected": PhotoFace.objects.filter(photo__event=event).count(),
+                },
+                "photos": photo_items,
+            }
+        )
 
 
 @extend_schema(

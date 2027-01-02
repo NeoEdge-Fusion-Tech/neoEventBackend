@@ -29,7 +29,7 @@ class NeoAdminStatsView(APIView):
         from accounts.models.user import User
         from accounts.models.profiles import VendorProfile
         from events.models.event import Event
-        from photos.models.photo import Photo
+        from photos.models.photo import Photo, UserPhoto
 
         user_counts = User.objects.values("role").annotate(count=Count("id"))
         role_map = {r["role"]: r["count"] for r in user_counts}
@@ -41,8 +41,18 @@ class NeoAdminStatsView(APIView):
         ai_map = {a["ai_status"]: a["count"] for a in ai_counts}
 
         total_photos = Photo.objects.count()
-        processed = ai_map.get("MAPPED_TO_USERS", 0) + ai_map.get("FACES_DETECTED", 0)
+        processed = (
+            ai_map.get("MAPPED_TO_USERS", 0)
+            + ai_map.get("FACES_DETECTED", 0)
+            + ai_map.get("NO_FACES", 0)
+        )
         ai_percent = round((processed / total_photos * 100), 1) if total_photos else 0
+        gallery_mails_sent = (
+            UserPhoto.objects.filter(notified_at__isnull=False)
+            .values("user_id", "event_id")
+            .distinct()
+            .count()
+        )
         
         now = timezone.now()
 
@@ -60,8 +70,9 @@ class NeoAdminStatsView(APIView):
             },
             "events": {
                 "total": Event.objects.count(),
-                "published": Event.objects.filter(status="PUBLISHED").count(),
-                "active": Event.objects.filter(status="ACTIVE").count(),
+                "published": Event.objects.filter(status="PUBLISHED", is_archived=False).count(),
+                "active": Event.objects.filter(status="ACTIVE", is_archived=False).count(),
+                "archived": Event.objects.filter(is_archived=True).count(),
                 "past": Event.objects.filter(end_date__lt=now).count(),
             },
             "photos": {
@@ -72,11 +83,12 @@ class NeoAdminStatsView(APIView):
                     "PENDING": ai_map.get("PENDING", 0),
                     "FACES_DETECTED": ai_map.get("FACES_DETECTED", 0),
                     "MAPPED_TO_USERS": ai_map.get("MAPPED_TO_USERS", 0),
+                    "NO_FACES": ai_map.get("NO_FACES", 0),
                     "FAILED": ai_map.get("FAILED", 0),
                 },
             },
             "system_activity": {
-                "gallery_mails_sent": 0  # placeholder for email logs
+                "gallery_mails_sent": gallery_mails_sent,
             }
         }
 

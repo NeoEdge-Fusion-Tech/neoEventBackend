@@ -1,6 +1,12 @@
-import boto3
+import re
 import uuid
+import boto3
 from django.conf import settings
+
+
+def _sanitize_filename(file_name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (file_name or "upload.jpg").strip())
+    return safe or "upload.jpg"
 
 def generate_bulk_presigned_upload_urls(event_name: str, event_id: str, files: list) -> list:
     """
@@ -16,7 +22,7 @@ def generate_bulk_presigned_upload_urls(event_name: str, event_id: str, files: l
         # Generate local upload proxy URLs
         for file_obj in files:
             file_name = file_obj.get("file_name")
-            unique_file_name = f"{uuid.uuid4()}_{file_name}"
+            unique_file_name = f"{uuid.uuid4()}_{_sanitize_filename(file_name)}"
             object_key = f"events/{clean_event_name}_{event_id}/gallery/images/{unique_file_name}"
             
             # The URL the React frontend will PUT the file to
@@ -54,7 +60,7 @@ def generate_bulk_presigned_upload_urls(event_name: str, event_id: str, files: l
         file_name = file_obj.get("file_name")
         file_type = file_obj.get("file_type")
         
-        unique_file_name = f"{uuid.uuid4()}_{file_name}"
+        unique_file_name = f"{uuid.uuid4()}_{_sanitize_filename(file_name)}"
         object_key = f"events/{clean_event_name}_{event_id}/gallery/images/{unique_file_name}"
         
         presigned_url = s3_client.generate_presigned_url(

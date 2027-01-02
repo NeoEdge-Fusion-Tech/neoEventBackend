@@ -255,7 +255,7 @@ class AttendeeRegistrationDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = EventRegistration
         fields = (
-            "id", "registration_code", "status", "checked_in", "registered_at",
+            "id", "registration_code", "status", "checked_in", "registered_at", "ai_consent",
             "event_id", "event_title", "event_slug", "event_description",
             "venue_name", "venue_address", "start_date", "end_date", "banner_image", "event_currency", "is_public_gallery_enabled",
             "ticket_type_name", "ticket_price",

@@ -95,13 +95,20 @@ def extract_faces_from_photos(photo_ids):
 @shared_task
 def notify_users_of_mapped_gallery(event_id):
     """
-    Finds all users who have matched photos for the event and sends them an email.
+    Finds all users who have NEW (unnotified) matched photos for the event,
+    emails them once, and stamps notified_at so they are not spammed on repeat clicks.
     """
-    user_ids = UserPhoto.objects.filter(event_id=event_id).values_list('user_id', flat=True).distinct()
+    from django.utils import timezone
+
+    user_ids = (
+        UserPhoto.objects.filter(event_id=event_id, notified_at__isnull=True)
+        .values_list('user_id', flat=True)
+        .distinct()
+    )
     users = User.objects.filter(id__in=user_ids)
     
     if not users.exists():
-        return "No users to notify."
+        return "No new users to notify."
         
     from events.models.event import Event
     try:
@@ -110,10 +117,21 @@ def notify_users_of_mapped_gallery(event_id):
         logger.error(f"Event {event_id} not found when trying to send emails.")
         return "Event not found."
         
+    from urllib.parse import quote
+
     sent_count = 0
+    now = timezone.now()
     for user in users:
-        frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:5173')
-        gallery_url = f"{frontend_url}/events/{event_id}/gallery?category=personal"
+        frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:5173').rstrip('/')
+        next_path = f"/events/{event_id}/gallery?category=personal"
+        is_guest_claim = not user.has_usable_password()
+        if is_guest_claim:
+            gallery_url = (
+                f"{frontend_url}/signup/attendee"
+                f"?email={quote(user.email)}&claim=1&next={quote(next_path)}"
+            )
+        else:
+            gallery_url = f"{frontend_url}{next_path}"
         
         from django.core.mail import EmailMultiAlternatives
         from django.template.loader import render_to_string
@@ -125,7 +143,8 @@ def notify_users_of_mapped_gallery(event_id):
             "user": user,
             "event": event,
             "gallery_url": gallery_url,
-            "frontend_url": frontend_url
+            "frontend_url": frontend_url,
+            "is_guest_claim": is_guest_claim,
         })
         
         text_content = strip_tags(html_content)
@@ -139,8 +158,13 @@ def notify_users_of_mapped_gallery(event_id):
             )
             msg.attach_alternative(html_content, "text/html")
             msg.send(fail_silently=False)
+            UserPhoto.objects.filter(
+                event_id=event_id,
+                user=user,
+                notified_at__isnull=True,
+            ).update(notified_at=now)
             sent_count += 1
         except Exception as e:
             logger.error(f"Failed to send gallery notification email to {user.email} for event {event_id}: {e}", exc_info=True)
             
-    return f"Sent notifications to {sent_count}/{users.count()} attendees."
+    return f"Sent notifications to {sent_count}/{users.count()} newly matched attendees."

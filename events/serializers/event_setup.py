@@ -20,19 +20,43 @@ class NestedCustomQuestionSerializer(serializers.ModelSerializer):
         model = CustomQuestion
         fields = ("id", "question_text", "question_type", "options", "is_required", "order")
 
+def _can_see_share_token(serializer, obj) -> bool:
+    request = serializer.context.get("request")
+    user = getattr(request, "user", None)
+    return bool(
+        user
+        and user.is_authenticated
+        and (obj.owner_id == user.id or getattr(user, "role", None) == "ADMIN")
+    )
+
+
 class EventListSerializer(serializers.ModelSerializer):
     owner_name = serializers.ReadOnlyField(source="owner.username")
     registered_count = serializers.SerializerMethodField()
+    photo_count = serializers.SerializerMethodField()
+    share_token = serializers.SerializerMethodField()
 
     class Meta:
         model = Event
         fields = (
-            "id", "title", "slug", "banner_image", "banner_portrait", "banner_video", "venue_name", "start_date", "end_date", "status", "owner_name", "registered_count", "currency", "country", "state_or_county", "registration_start", "registration_deadline", "attendees_notified_at"
+            "id", "title", "slug", "banner_image", "banner_portrait", "banner_video", "venue_name",
+            "start_date", "end_date", "status", "is_public", "is_archived", "archived_at",
+            "share_token", "owner_name", "registered_count", "photo_count", "currency",
+            "country", "state_or_county", "registration_start", "registration_deadline",
+            "attendees_notified_at"
         )
 
     @extend_schema_field(serializers.IntegerField())
     def get_registered_count(self, obj):
         return obj.registrations.count()
+
+    @extend_schema_field(serializers.IntegerField())
+    def get_photo_count(self, obj):
+        return obj.photos.count()
+
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_share_token(self, obj):
+        return str(obj.share_token) if _can_see_share_token(self, obj) else None
 
 class EventDetailSerializer(serializers.ModelSerializer):
     owner_name = serializers.ReadOnlyField(source="owner.first_name")
@@ -41,7 +65,9 @@ class EventDetailSerializer(serializers.ModelSerializer):
     ticket_types = NestedTicketTypeSerializer(many=True, read_only=True)
     custom_questions = NestedCustomQuestionSerializer(many=True, read_only=True)
     registered_count = serializers.SerializerMethodField()
+    photo_count = serializers.SerializerMethodField()
     vendors = serializers.SerializerMethodField()
+    share_token = serializers.SerializerMethodField()
 
     class Meta:
         model = Event
@@ -49,10 +75,16 @@ class EventDetailSerializer(serializers.ModelSerializer):
             "id", "title", "slug", "description", "venue_name", "venue_address", "country", "state_or_county",
             "start_date", "end_date", "number_of_days", "registration_start", 
             "registration_deadline", "max_participants", "banner_image", "banner_portrait", "banner_video", 
-            "status", "is_public", "is_public_gallery_enabled", "is_live", "can_register", "owner", "owner_name", 
-            "ticket_types", "custom_questions", "registered_count", "currency", "vendors", "attendees_notified_at", "created_at", "updated_at",
+            "status", "is_public", "is_archived", "archived_at", "share_token", "is_public_gallery_enabled",
+            "is_live", "can_register", "owner", "owner_name", "ticket_types", "custom_questions",
+            "registered_count", "photo_count", "currency", "vendors", "attendees_notified_at",
+            "created_at", "updated_at",
         )
-        read_only_fields = ("id", "slug", "owner", "created_at", "updated_at")
+        read_only_fields = ("id", "slug", "share_token", "is_archived", "archived_at", "owner", "created_at", "updated_at")
+
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_share_token(self, obj):
+        return str(obj.share_token) if _can_see_share_token(self, obj) else None
 
     @extend_schema_field(serializers.BooleanField())
     def get_is_live(self, obj):
@@ -65,6 +97,10 @@ class EventDetailSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.IntegerField())
     def get_registered_count(self, obj):
         return obj.registrations.count()
+
+    @extend_schema_field(serializers.IntegerField())
+    def get_photo_count(self, obj):
+        return obj.photos.count()
 
     @extend_schema_field(serializers.ListField(child=serializers.DictField()))
     def get_vendors(self, obj):
@@ -101,7 +137,7 @@ class EventCreateSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = Event
-        exclude = ("slug", "owner")
+        exclude = ("slug", "owner", "share_token")
 
     def to_internal_value(self, data):
         import json

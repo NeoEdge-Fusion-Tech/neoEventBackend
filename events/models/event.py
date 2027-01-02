@@ -1,4 +1,5 @@
 # events/models/event.py
+import hmac
 import uuid
 from django.db import models
 from django.conf import settings
@@ -54,6 +55,9 @@ class Event(UUIDPkField):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
     is_public = models.BooleanField(default=True)
     is_public_gallery_enabled = models.BooleanField(default=True)
+    is_archived = models.BooleanField(default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
+    share_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     currency = models.CharField(max_length=10, default="USD")
     badge_template = models.TextField(
         null=True, 
@@ -78,6 +82,11 @@ class Event(UUIDPkField):
             unique_id = str(uuid.uuid4())[:8]
             self.slug = f"{base_slug}-{unique_id}"
         super().save(*args, **kwargs)
+
+    def has_valid_invite(self, token) -> bool:
+        if not token:
+            return False
+        return hmac.compare_digest(str(self.share_token), str(token).strip())
 
     @property
     def is_live(self):

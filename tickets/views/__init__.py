@@ -11,6 +11,7 @@ from .attendee import (
     MyAttendeeProfileView,
     PaymentHistoryView,
     TransferRegistrationView,
+    UpdateRegistrationAIConsentView,
 )
 from .export import *
 from .validator_checkin import *
